@@ -10,6 +10,9 @@ Two paths:
   the MoE input plus the stock gate's softmax probs), replays ``--corpus-file``
   through it, and calibrates on those per-layer streams. It refuses outright
   without a visible CUDA device.
+
+Every refusal (no CUDA, missing ``--corpus-file``, a checkpoint whose MoE blocks
+cannot be hooked) prints one line on stderr and exits **2**; ``0`` on success.
 """
 
 from __future__ import annotations
@@ -69,6 +72,13 @@ def _token_chunks(rows: torch.Tensor, calib_tokens: int, seq_len: int):
         yield rows[start:start + seq_len].unsqueeze(0)
 
 
+def _refuse(message: str) -> int:
+    """Print a refusal on stderr and hand back the exit code the CLI contract
+    promises: ``2`` for every refused precondition, never the default ``1``."""
+    print(message, file=sys.stderr)
+    return 2
+
+
 def _finish(router: LuhmannRouter, pairs: dict, args: argparse.Namespace) -> int:
     report = calibrate(
         router, pairs, args.lam, args.out_dir,
@@ -104,16 +114,16 @@ def _run_tiny(args: argparse.Namespace) -> int:
 
 def _run_real(args: argparse.Namespace) -> int:
     if not torch.cuda.is_available():
-        raise SystemExit(
+        raise SystemExit(_refuse(
             "ferd-calibrate: the real-model calibration path needs a visible CUDA "
             "device and none is available (CUDA_VISIBLE_DEVICES empty?). Run it on "
             "the GPU box, or use --tiny-debug N for a CPU smoke run."
-        )
+        ))
     if not args.corpus_file:
-        raise SystemExit(
+        raise SystemExit(_refuse(
             "ferd-calibrate: the real-model path needs --corpus-file with the "
             "calibration corpus text."
-        )
+        ))
     from transformers import AutoModelForCausalLM, AutoTokenizer  # GPU path only
 
     cfg = FerdConfig.from_pretrained(args.model)
@@ -126,10 +136,10 @@ def _run_real(args: argparse.Namespace) -> int:
     backbone = getattr(model, "model", model)
     layers = getattr(backbone, "layers", None)
     if layers is None or len(layers) != cfg.num_hidden_layers:
-        raise SystemExit(
+        raise SystemExit(_refuse(
             f"ferd-calibrate: expected {cfg.num_hidden_layers} decoder layers in "
             f"{args.model}, found {0 if layers is None else len(layers)}; cannot hook MoE routing."
-        )
+        ))
 
     router = LuhmannRouter(cfg)
     router.eval()
@@ -158,10 +168,10 @@ def _run_real(args: argparse.Namespace) -> int:
         if gate is None:
             for h in handles:
                 h.remove()
-            raise SystemExit(
+            raise SystemExit(_refuse(
                 f"ferd-calibrate: decoder layer {i} exposes no .mlp.gate; cannot "
                 "capture the stock router probabilities."
-            )
+            ))
         handles.append(mlp.register_forward_pre_hook(pre_hook(i)))
         handles.append(gate.register_forward_hook(gate_hook(i)))
 

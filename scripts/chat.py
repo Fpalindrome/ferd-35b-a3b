@@ -352,6 +352,16 @@ class RealChatSession:
                 self.model.generate(**kwargs)
         except Exception as err:            # hand the fault to reply(), not to the thread
             self._gen_error = err
+        finally:
+            # ``generate()`` ends the streamer only when it *returns*, so a fault
+            # here would leave reply() blocked in ``text_queue.get()`` forever.
+            # end() is in the finally (not just the except) because that holds for
+            # any exit from the worker, and a second end() on the success path is
+            # inert: the queue is unbounded and the consumer already saw its
+            # sentinel.
+            streamer = kwargs.get("streamer")
+            if streamer is not None:
+                streamer.end()
 
     def new_session(self) -> None:
         if self.router is not None:

@@ -1,4 +1,4 @@
-import json, math, torch, pytest
+import json, math, os, subprocess, sys, torch, pytest
 from pathlib import Path
 from ferd_35b_a3b.config import FerdConfig
 from ferd_35b_a3b.luhmann import LuhmannRouter
@@ -125,13 +125,38 @@ def test_calibrate_cli_tiny_debug_smoke(tmp_path):
     assert list((tmp_path / "pairs_v2").glob("layer_*.safetensors"))
 
 
-def test_calibrate_cli_refuses_real_model_without_cuda(tmp_path, monkeypatch):
+def test_calibrate_cli_refuses_real_model_without_cuda(tmp_path, monkeypatch, capsys):
     import calibrate as calibrate_cli
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     with pytest.raises(SystemExit) as exc:
         calibrate_cli.main(["--out-dir", str(tmp_path)])
-    assert "CUDA" in str(exc.value)
+    assert exc.value.code == 2
+    assert "CUDA" in capsys.readouterr().err
+
+
+def test_calibrate_cli_refuses_missing_corpus_with_rc2(tmp_path, monkeypatch, capsys):
+    import calibrate as calibrate_cli
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    with pytest.raises(SystemExit) as exc:
+        calibrate_cli.main(["--out-dir", str(tmp_path)])
+    assert exc.value.code == 2
+    assert "--corpus-file" in capsys.readouterr().err
+
+
+def test_calibrate_cli_no_cuda_refusal_exits_2_as_a_process(tmp_path):
+    """The documented CLI contract: a refusal is exit 2, measured in a real
+    subprocess. ``-1`` (not "") because an empty CUDA_VISIBLE_DEVICES is ignored
+    by the CUDA runtime on Windows."""
+    script = Path(__file__).resolve().parents[1] / "scripts" / "calibrate.py"
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="-1",
+               PYTHONPATH=str(script.parents[1] / "src"))
+    proc = subprocess.run([sys.executable, str(script), "--out-dir", str(tmp_path)],
+                          capture_output=True, text=True, env=env)
+    assert proc.returncode == 2, proc.stderr
+    assert "CUDA" in proc.stderr and "Traceback" not in proc.stderr
+    assert not list(tmp_path.glob("observers.safetensors"))
 
 
 def test_load_observers_roundtrip_is_bitwise(tiny_cfg, tmp_path):
@@ -175,6 +200,22 @@ def test_load_observers_missing_key_raises(tiny_cfg, tmp_path):
     save_file(tensors, path)
     with pytest.raises(KeyError, match="W_id.weight"):
         load_observers(path, LuhmannRouter(tiny_cfg))
+
+
+def test_load_observers_rejects_a_bigger_model_file(tiny_cfg, tmp_path):
+    """A 6-layer checkpoint's observers must not load into a 4-layer router with
+    two layers silently dropped: the extra layers are the whole point of the
+    mismatch."""
+    big = FerdConfig(
+        num_hidden_layers=tiny_cfg.num_hidden_layers + 2,
+        num_experts=tiny_cfg.num_experts, hidden_size=tiny_cfg.hidden_size,
+        moe_intermediate_size=tiny_cfg.moe_intermediate_size,
+        rank_identity=tiny_cfg.rank_identity, observer_dim=tiny_cfg.observer_dim,
+        local_candidates=tiny_cfg.local_candidates, top_k=tiny_cfg.top_k,
+    )
+    save_observers(LuhmannRouter(big), str(tmp_path))
+    with pytest.raises(ValueError, match=r"carries 6 layers for a 4-layer router"):
+        load_observers(tmp_path / "observers.safetensors", LuhmannRouter(tiny_cfg))
 
 
 def test_load_observers_shape_mismatch_raises(tiny_cfg, tmp_path):

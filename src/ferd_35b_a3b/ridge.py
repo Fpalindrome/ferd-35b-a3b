@@ -291,12 +291,20 @@ def load_observers(path: str | Path, router: LuhmannRouter) -> int:
         file = file / "observers.safetensors"
     tensors = load_file(file)
 
-    expected = [f"L{L}.{name}"
-                for L in range(router.cfg.num_hidden_layers) for name in _PACK_TENSORS]
+    n_router = router.cfg.num_hidden_layers
+    layer_ids = [int(key.split(".", 1)[0][1:]) for key in tensors
+                 if key.split(".", 1)[0][1:].isdigit()]
+    if layer_ids and max(layer_ids) + 1 > n_router:
+        raise ValueError(
+            f"{file} carries {max(layer_ids) + 1} layers for a {n_router}-layer router: "
+            "the observers were calibrated for a deeper model"
+        )
+
+    expected = [f"L{L}.{name}" for L in range(n_router) for name in _PACK_TENSORS]
     missing = [key for key in expected if key not in tensors]
     if missing:
         raise KeyError(
-            f"{file} is not a complete observer file for {router.cfg.num_hidden_layers} "
+            f"{file} is not a complete observer file for {n_router} "
             f"layers; missing keys: {', '.join(missing[:4])}"
             + (f" (+{len(missing) - 4} more)" if len(missing) > 4 else "")
         )

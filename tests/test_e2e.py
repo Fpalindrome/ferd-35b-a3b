@@ -26,14 +26,36 @@ def test_exports_complete():
         assert hasattr(pkg, name)
 
 
-def test_reset_session_bitwise_replay():
+def test_reset_session_restores_rel_mem_bitwise():
+    """What a session boundary guarantees: the alliance memory returns to the
+    calibrated base bitwise and the counters restart. What it deliberately does
+    **not** do is rewind ``ema_win`` — the win-rate prior is the slower
+    timescale, so the pass after a reset routes differently on purpose."""
     cfg = FerdConfig(num_hidden_layers=4, num_experts=16, hidden_size=32,
                      moe_intermediate_size=8, rank_identity=8, observer_dim=8,
                      local_candidates=8, top_k=4, resonance_threshold=0.02)
-    r1, o1 = full_chain(cfg, 7)
-    assert any(not torch.equal(p.rel_mem, p.rel_mem_base) for p in r1.packs)  # session layer diverged
-    r1.reset_session()
-    r2, o2 = full_chain(cfg, 7)          # fresh pack init, same seed
+    router, _ = full_chain(cfg, 7)
+    assert any(not torch.equal(p.rel_mem, p.rel_mem_base) for p in router.packs)
+    win_before = [p.ema_win.clone() for p in router.packs]
+    assert any(bool(p.ema_win.any()) for p in router.packs)      # forwards left a prior
+
+    router.reset_session()
+    assert all(torch.equal(p.rel_mem, p.rel_mem_base) for p in router.packs)
+    assert all(torch.equal(p.ema_win, before)
+               for p, before in zip(router.packs, win_before))
+    stats = router.stats()
+    assert stats["silence_skips"] == 0 and stats["routed_tokens"] == 0
+
+
+def test_fresh_construction_at_same_seed_replays_bitwise():
+    """Replay determinism is fresh construction under one seed: identical pack
+    init and identical inputs reproduce expert ids and weights exactly. Pair it
+    with the reset test above: reset_session() is not the replay switch."""
+    cfg = FerdConfig(num_hidden_layers=4, num_experts=16, hidden_size=32,
+                     moe_intermediate_size=8, rank_identity=8, observer_dim=8,
+                     local_candidates=8, top_k=4, resonance_threshold=0.02)
+    _, o1 = full_chain(cfg, 7)
+    _, o2 = full_chain(cfg, 7)
     assert torch.equal(o1[3][1], o2[3][1]) and torch.allclose(o1[3][0], o2[3][0], atol=0)
 
 

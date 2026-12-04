@@ -1,6 +1,7 @@
 import pathlib
 import subprocess
 import sys
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -46,14 +47,31 @@ def _tiny_chat_cfg():
                       ngram_vocab_size_base=64, ple_embed_dim=8)
 
 
-def _stub_real_path(monkeypatch):
+def _bare_stream_session():
+    """A session wired just enough for ``reply()``: stub tokenizer, no model."""
+    session = chat.RealChatSession.__new__(chat.RealChatSession)
+    session.conv = []
+    session.args = chat.build_argparser().parse_args([])
+    session.stats = chat.StreamingStats()
+    session._irr = {}
+    session._gen_error = None
+    prompt = SimpleNamespace(to=lambda _device: torch.zeros(1, 2, dtype=torch.long))
+    session.tokenizer = SimpleNamespace(
+        apply_chat_template=lambda *args, **kwargs: prompt)
+    return session
+
+
+def _stub_real_path(monkeypatch, tmp_path):
     """Open the real-path gates without touching CUDA or the hub, and keep the
-    host structures cheap: these tests assert on CLI exit codes and messages."""
+    host structures cheap: these tests assert on CLI exit codes and messages.
+    The cwd moves into ``tmp_path`` so no test can pick up a repo-local
+    ``checkpoints/`` observer file."""
     class _Cfg:
         @staticmethod
         def from_pretrained(model_id):
             return _tiny_chat_cfg()
 
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(chat, "FerdConfig", _Cfg)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(chat, "_make_bank",
@@ -62,10 +80,10 @@ def _stub_real_path(monkeypatch):
                         lambda cfg, pin: (SimpleNamespace(), "paged"))
 
 
-def test_model_load_failure_exits_2_without_traceback(monkeypatch, capsys):
+def test_model_load_failure_exits_2_without_traceback(monkeypatch, capsys, tmp_path):
     import transformers
 
-    _stub_real_path(monkeypatch)
+    _stub_real_path(monkeypatch, tmp_path)
 
     def _boom(cls, *args, **kwargs):
         raise OSError("hub connection refused")
@@ -77,10 +95,10 @@ def test_model_load_failure_exits_2_without_traceback(monkeypatch, capsys):
     assert "could not load nowhere/nope" in err and "Traceback" not in err
 
 
-def test_decoder_layer_count_mismatch_exits_2(monkeypatch, capsys):
+def test_decoder_layer_count_mismatch_exits_2(monkeypatch, capsys, tmp_path):
     import transformers
 
-    _stub_real_path(monkeypatch)
+    _stub_real_path(monkeypatch, tmp_path)
 
     class _FakeModel:
         def __init__(self):
@@ -102,10 +120,10 @@ def test_decoder_layer_count_mismatch_exits_2(monkeypatch, capsys):
     assert "expected 2 decoder layers" in err and "Traceback" not in err
 
 
-def test_missing_mlp_gate_exits_2(monkeypatch, capsys):
+def test_missing_mlp_gate_exits_2(monkeypatch, capsys, tmp_path):
     import transformers
 
-    _stub_real_path(monkeypatch)
+    _stub_real_path(monkeypatch, tmp_path)
 
     class _FakeModel:
         def __init__(self):
@@ -178,13 +196,42 @@ def test_anchor_fault_is_a_setup_error(tiny_cfg):
 def test_generate_fault_surfaces_from_the_worker_thread():
     session = chat.RealChatSession.__new__(chat.RealChatSession)
     session._gen_error = None
+    ended = []
 
     def _boom(**kwargs):
         raise RuntimeError("expert weights unreadable")
 
     session.model = SimpleNamespace(generate=_boom)
-    session._generate()
+    streamer = SimpleNamespace(end=lambda: ended.append(True))
+    session._generate(streamer=streamer)
     assert isinstance(session._gen_error, RuntimeError)
+    assert ended == [True]                       # the consumer must be released
+
+
+def test_generation_fault_ends_the_stream_and_raises():
+    """reply() must return, not block: transformers calls ``streamer.end()``
+    only when ``generate()`` returns, so a fault in the worker thread has to
+    close the queue itself or the consumer waits in ``text_queue.get()``."""
+    session = _bare_stream_session()
+
+    def _boom(**kwargs):
+        raise chat.ChatSetupError("layer 3 exposes no .mlp.gate")
+
+    session.model = SimpleNamespace(generate=_boom)
+    faults = []
+
+    def _run():
+        try:
+            session.reply("hi")
+        except BaseException as err:            # asserted below
+            faults.append(err)
+
+    consumer = threading.Thread(target=_run, daemon=True)
+    consumer.start()
+    consumer.join(timeout=5)
+    assert not consumer.is_alive(), "reply() never returned: the stream stayed open"
+    assert isinstance(faults[0], chat.ChatSetupError)
+    assert session.conv == [{"role": "user", "content": "hi"}]   # fault: no half-turn kept
 
 
 def test_observers_default_lookup_only_when_checkpoints_exists(tmp_path, monkeypatch):
@@ -245,7 +292,7 @@ def test_apply_observers_uncalibrated_note_and_missing_path(tiny_cfg, tmp_path, 
 
 
 def test_missing_observers_file_exits_2_before_any_model_load(monkeypatch, capsys, tmp_path):
-    _stub_real_path(monkeypatch)
+    _stub_real_path(monkeypatch, tmp_path)
     rc = chat.main(["--observers", str(tmp_path / "gone.safetensors"), "--prompt", "hi"])
     err = capsys.readouterr().err
     assert rc == 2

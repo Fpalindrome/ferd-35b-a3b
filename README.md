@@ -52,7 +52,8 @@ process. VRAM probes are injected lambdas; `ExpertBank` refuses to call
 ## Quickstart
 
 ```bash
-# 1. Calibrate the dual poles (~30 s): one corpus pass, then a closed-form solve.
+# 1. Calibrate the dual poles (order of tens of seconds): one corpus pass, then
+#    a closed-form solve per pole.
 python scripts/calibrate.py --corpus-file corpus.txt --calib-tokens 2048 \
     --competence-alpha 0.5 --lam 1.0 --pairs-dir pairs_v2/ --out-dir checkpoints/
 
@@ -85,13 +86,17 @@ python scripts/chat.py        --dry-run --prompt hello               # make smok
 `--arm` takes one of these, or `all` (one subprocess per arm, parent
 environment untouched):
 
-| Arm | Config | Isolates |
+| Arm | Override | Isolates |
 | --- | --- | --- |
 | `stock_top8` | `stock_router = True` | Bit-exact native top-8 routing; no gate, screen, election or memory writes. |
 | `luhmann_v4_committee40` | defaults | The full V4 stack: Top-40 committee, peer election, repulsion, alliance memory. |
 | `luhmann_v4_silent_gate` | `resonance_threshold = 0.05` | Selective resonance: tokens under the clarity threshold dispatch no routed experts. |
 | `luhmann_first_order` | `local_candidates = 8` | Second-order peer election vs. a first-order screen. |
 | `random8` | `expert_selection = "random"` | Random 8-of-256 dispatch with the observers still scoring — separates routing quality from observer activity. |
+
+`expert_selection` is not a `FerdConfig` field: `_apply_overrides` returns keys
+that are not config fields, and the bench runner / chat harness uses it to pick
+the dispatch backend.
 
 Metrics land in `results/<arm>.json`, written temp-file + `os.replace`, so a
 crashed arm never leaves a half-written file. `--verdict` then applies the
@@ -134,10 +139,10 @@ Safety caps, enforced rather than advisory:
 | `make test` | `CUDA_VISIBLE_DEVICES="" python -m pytest -q` |
 | `make smoke` | `CUDA_VISIBLE_DEVICES="" python scripts/chat.py --dry-run --no-thinking --prompt "hello"` — deterministic 24-token stream plus the status line, no CUDA, no transformers. |
 
-Exit codes across the CLIs: `0` success, `1` verdict FAIL (eval ladder),
-`2` configuration error or refused precondition (missing CUDA, over-cap pin
-budget, busy GPU, bad flag, unreadable checkpoint shape) — always with a
-one-line message on stderr, never a traceback.
+Exit codes are the same contract in all three CLIs: `0` success, `1` verdict
+FAIL (eval ladder), `2` configuration error or refused precondition (missing
+CUDA, over-cap pin budget, busy GPU, bad flag, unreadable checkpoint shape,
+incomplete observer file) — always with a one-line message on stderr.
 
 ## Chat REPL
 
@@ -175,10 +180,17 @@ router.reset_session()   # rel_mem -> rel_mem_base bitwise, counters zeroed
 
 ## Determinism
 
-`reset_session()` is the benchmark handle: `rel_mem` returns to the calibrated
-`rel_mem_base` bitwise and the silence counters restart, so a replayed pass
-with the same seed reproduces expert ids and weights exactly
-(`tests/test_e2e.py::test_reset_session_bitwise_replay`). The slower timescales
-— `rel_mem_base`, the `ema_win` win-rate prior and the fitted poles — survive a
-session boundary on purpose. The dry-run chat stream is seeded from
-`sha256(prompt)`, so `make smoke` is stable across processes.
+`reset_session()` restores the alliance memory bitwise: every pack's `rel_mem`
+returns byte-for-byte to its calibrated `rel_mem_base` and the silence counters
+restart (`tests/test_rel_mem.py::test_reset_session_bitwise`,
+`test_router_reset_zeroes_counters`, and across the whole router in
+`tests/test_e2e.py::test_reset_session_restores_rel_mem_bitwise`). It is **not**
+a replay switch — the `ema_win` win-rate prior and the fitted poles survive the
+boundary on purpose, so the pass after a reset routes differently.
+
+Replay determinism is fresh construction at the same seed: a router built after
+`torch.manual_seed(s)` and routed over identical inputs reproduces expert ids
+and mixing weights exactly, layer for layer
+(`tests/test_e2e.py::test_fresh_construction_at_same_seed_replays_bitwise`).
+That is what a benchmark arm gets from a re-run. The dry-run chat stream is
+seeded from `sha256(prompt)`, so `make smoke` is stable across processes.
