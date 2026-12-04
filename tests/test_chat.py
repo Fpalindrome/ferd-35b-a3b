@@ -340,34 +340,73 @@ def test_ple_opt_in_refuses_over_budget_before_allocating(monkeypatch, capsys, t
     assert "Traceback" not in err
 
 
-def test_wire_ple_host_table_replaces_matching_embeddings():
+class _PleModule(torch.nn.Module):
+    """Embedding-shaped module carrying non-zero rows, as a checkpoint does."""
+
+    def __init__(self, rows: int, dim: int):
+        super().__init__()
+        self.register_buffer(
+            "weight",
+            torch.arange(rows * dim, dtype=torch.float32).reshape(rows, dim) + 1.0)
+
+    def forward(self, ids):
+        return self.weight[ids]
+
+
+class _PleNet(torch.nn.Module):
+    def __init__(self, rows: int, dim: int):
+        super().__init__()
+        self.ple = _PleModule(rows, dim)
+        self.gate = torch.nn.Linear(3, 3)
+
+
+def test_ple_file_rows_override_the_checkpoint_rows():
+    """``--ple-host-table PATH`` exists to substitute a table: the file's rows win,
+    but wiring still requires a module of that shape in the model."""
     from ferd_35b_a3b.ple_offload import PleHostTable
 
     rows, dim = 12, 4
     table = PleHostTable(rows, dim, torch.float32, pin_memory=False, budget_gb=1.0)
-    table.embeddings.copy_(torch.arange(rows * dim, dtype=torch.float32).reshape(rows, dim))
+    table.embeddings.copy_(-torch.arange(rows * dim, dtype=torch.float32).reshape(rows, dim))
+    net = _PleNet(rows, dim)
+    checkpoint_rows = net.ple.weight.detach().clone()
 
-    class _Ple(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.register_buffer("weight", torch.zeros(rows, dim))   # deliberately wrong rows
-
-        def forward(self, ids):
-            return self.weight[ids]
-
-    class _Net(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.ple = _Ple()
-            self.gate = torch.nn.Linear(3, 3)
-
-    net = _Net()
-    assert chat._wire_ple_host_table(net, table) == 1
+    assert chat._wire_ple_host_table(net, table, seed=False) == 1
     ids = torch.tensor([[0, 5, 11]])
     out = net.ple(ids)
     assert torch.equal(out, table.embeddings[ids])           # served from host DRAM
-    assert not torch.equal(out, net.ple.weight[ids])         # parameter no longer read
-    assert torch.equal(net.gate(torch.ones(3)), net.gate(torch.ones(3)))
+    assert not torch.equal(out, checkpoint_rows[ids])        # checkpoint rows not read
+
+
+def test_auto_ple_table_is_seeded_from_the_checkpoint_weights():
+    """``--ple-host-table auto`` moves the model's own rows into host DRAM. A
+    zero-filled table wired over a learned embedding is semantic corruption that
+    still reports a working tier, so the matched module's weights seed the table
+    before the forward is replaced."""
+    from ferd_35b_a3b.ple_offload import PleHostTable
+
+    rows, dim = 12, 4
+    table = PleHostTable(rows, dim, torch.float32, pin_memory=False, budget_gb=1.0)
+    net = _PleNet(rows, dim)
+    checkpoint_rows = net.ple.weight.detach().clone()
+    assert torch.count_nonzero(table.embeddings) == 0        # freshly allocated, empty
+
+    assert chat._wire_ple_host_table(net, table, seed=True) == 1
+    ids = torch.tensor([[0, 5, 11]])
+    out = net.ple(ids)
+    assert torch.equal(out, checkpoint_rows[ids])            # learned rows, not zeros
+    assert torch.equal(table.embeddings, checkpoint_rows)
+
+
+def test_unusable_ple_file_exits_2_without_traceback(monkeypatch, capsys, tmp_path):
+    """A named --ple-host-table path that cannot be used is a refusal (rc 2, one
+    line on stderr), not a ChatSetupError escaping through main as a traceback."""
+    _stub_real_path(monkeypatch, tmp_path)
+    rc = chat.main(["--ple-host-table", str(tmp_path / "absent.safetensors"),
+                    "--prompt", "hi"])
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert "PLE table" in err and "absent.safetensors" in err and "Traceback" not in err
 
 
 def test_wire_ple_host_table_refuses_a_model_without_one():
@@ -375,9 +414,54 @@ def test_wire_ple_host_table_refuses_a_model_without_one():
 
     table = PleHostTable(12, 4, torch.float32, pin_memory=False, budget_gb=1.0)
     with pytest.raises(chat.ChatSetupError, match="no PLE embedding"):
-        chat._wire_ple_host_table(torch.nn.Module(), table)
+        chat._wire_ple_host_table(_PleNet(6, 3), table, seed=True)
 
 
 def test_status_reports_ple_off_by_default():
     payload = chat.status_payload({"tok_s": 1.0}, {}, {"cache": {}}, "off", "uncalibrated")
     assert payload["ple_mode"] == "off"
+
+
+def test_auto_ple_offload_moves_the_loaded_model_rows(monkeypatch, tmp_path):
+    """The real call site: ``--ple-host-table auto`` must offload the rows the
+    checkpoint loaded, not wire a zero table over them."""
+    import transformers
+
+    _stub_real_path(monkeypatch, tmp_path)
+    cfg = _tiny_chat_cfg()
+    rows, dim = cfg.ngram_vocab_size_base, cfg.ple_embed_dim
+
+    class _FakeModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.ple = _PleModule(rows, dim)
+            backbone = torch.nn.Module()
+            backbone.layers = torch.nn.ModuleList([
+                torch.nn.ModuleDict({"mlp": torch.nn.ModuleDict(
+                    {"gate": torch.nn.Linear(2, 2)})})
+                for _ in range(cfg.num_hidden_layers)])
+            self.model = backbone
+
+        def to(self, _device):
+            return self
+
+        def eval(self):
+            return self
+
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained",
+                        classmethod(lambda cls, *a, **k: SimpleNamespace()))
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained",
+                        classmethod(lambda cls, *a, **k: _FakeModel()))
+    session = chat._build_real(chat.build_argparser().parse_args(
+        ["--ple-host-table", "auto", "--prompt", "hi"]))
+    try:
+        assert session is not None
+        assert session.ple_mode == "paged"          # pinned refused without CUDA
+        assert torch.count_nonzero(session.ple.embeddings) > 0   # not the zeros
+        ids = torch.tensor([[0, 5, 11]])
+        gathered = session.model.ple(ids)
+        assert torch.equal(gathered, session.ple.embeddings[ids])
+        session.model.ple.weight.fill_(0.0)         # the parameter is never read again
+        assert torch.equal(session.model.ple(ids), gathered)
+    finally:
+        session.close()

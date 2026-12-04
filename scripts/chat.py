@@ -243,7 +243,10 @@ class RealChatSession:
                 " cannot hook MoE routing."
             )
         if ple is not None:
-            _wire_ple_host_table(self.model, ple)   # opt-in offload must be read
+            # auto offloads the model's own rows (seeded here, after load);
+            # a PATH table already holds the rows the caller asked for.
+            _wire_ple_host_table(self.model, ple,
+                                 seed=args.ple_host_table == "auto")
         self._anchor_left = set(args.anchor_layer)
         self._x = None
         self._irr: dict[int, float | None] = {}
@@ -443,7 +446,14 @@ def _build_ple(cfg: FerdConfig, pin_budget_bytes: int,
     that bounds the cold-expert tiers), so a stock-shape opt-in raises
     ``ValueError`` **before** allocating instead of committing 41 GB of host
     memory. Page-locking is used only when a CUDA device is visible and the table
-    fits the budget; without a device the same table is pageable (``"paged"``).
+    fits the budget; without a device, or when the OS refuses the page lock, the
+    same table is pageable (``"paged"``).
+
+    ``"auto"`` deliberately leaves the rows zero: they are copied out of the
+    matched checkpoint module by :func:`_wire_ple_host_table` after the model is
+    loaded, which is the only ordering that offloads the model's own embeddings
+    rather than replacing them. ``"PATH"`` seeds from the file here, and those
+    rows override the checkpoint's.
     """
     import torch
 
@@ -455,8 +465,16 @@ def _build_ple(cfg: FerdConfig, pin_budget_bytes: int,
     itemsize = torch.empty((), dtype=dtype).element_size()
     estimate = cfg.ngram_vocab_size_base * cfg.ple_embed_dim * itemsize
     pin = estimate <= pin_budget_bytes and torch.cuda.is_available()
-    table = PleHostTable(cfg.ngram_vocab_size_base, cfg.ple_embed_dim, dtype,
-                         pin_memory=pin, budget_gb=pin_budget_bytes / _GIB)
+    try:
+        table = PleHostTable(cfg.ngram_vocab_size_base, cfg.ple_embed_dim, dtype,
+                             pin_memory=pin, budget_gb=pin_budget_bytes / _GIB)
+    except RuntimeError:
+        # Page-locking can be refused by the OS or driver (locked-memory limit)
+        # even with a visible device. The tier is then pageable host DRAM: same
+        # residency, minus copy overlap — reported, not hidden.
+        table = PleHostTable(cfg.ngram_vocab_size_base, cfg.ple_embed_dim, dtype,
+                             pin_memory=False, budget_gb=pin_budget_bytes / _GIB)
+        pin = False
     if source != "auto":
         _load_ple_rows(table, source)
     return table, ("pinned" if pin else "paged")
@@ -483,7 +501,7 @@ def _load_ple_rows(table: PleHostTable, path: str) -> None:
     table.embeddings.copy_(rows.to(table.embeddings.dtype))
 
 
-def _wire_ple_host_table(model, table: PleHostTable) -> int:
+def _wire_ple_host_table(model, table: PleHostTable, *, seed: bool) -> int:
     """Route every PLE embedding in ``model`` through the host table.
 
     Duck-typed on shape rather than class name: the HF module holding Qwen 4's
@@ -492,15 +510,26 @@ def _wire_ple_host_table(model, table: PleHostTable) -> int:
     table. Its ``forward`` becomes a :meth:`PleHostTable.gather_to` on the
     module's own device, so the parameter is never read — a checkpoint loader
     that keeps the rows off-device (or frees them) then actually saves the VRAM.
+
+    ``seed=True`` (``--ple-host-table auto``) copies the matched module's weights
+    into the table *before* replacing the forward: an unseeded table would serve
+    zeros in place of learned n-gram rows and still report a working tier, which
+    is corruption, not offload. ``seed=False`` (``PATH``) keeps the file's rows,
+    which override the checkpoint's by design. Seeding happens once, from the
+    first match; further matches read the same table.
+
     Returns the number of modules rewired; zero matches is a refusal, because an
     opted-in offload that silently hooked nothing would report a tier that was
-    never used.
+    never used, and ``PATH`` rows would then be substituted for a model that has
+    no such table at all.
     """
     rewired = 0
     for _name, module in model.named_modules():
         weight = getattr(module, "weight", None)
         if weight is None or weight.ndim != 2 or tuple(weight.shape) != (table.rows, table.dim):
             continue
+        if seed and rewired == 0:
+            table.embeddings.copy_(weight.detach().to(table.embeddings.dtype))
         device = weight.device
 
         def forward(ids, *_args, _table=table, _device=device, **kwargs):
@@ -583,8 +612,11 @@ def _build_real(args: argparse.Namespace) -> RealChatSession | None:
         return None
     try:
         ple, ple_mode = _build_ple(cfg, bank.pin_budget_bytes, args.ple_host_table)
-    except ValueError as err:                # PleHostTable allocation guard
+    except ValueError as err:      # PleHostTable allocation guard
         print(f"ferd-chat: PLE host table refused: {err}", file=sys.stderr)
+        return None
+    except ChatSetupError as err:  # --ple-host-table PATH unreadable or mismatched
+        print(f"ferd-chat: {err}", file=sys.stderr)
         return None
     try:
         router = None if args.stock else _make_router(cfg)

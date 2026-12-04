@@ -161,9 +161,10 @@ Useful flags: `--stock` (bit-exact native routing, observers off),
 `--resonance-threshold τ`, `--vram-budget auto|GiB`,
 `--anchor-layer L` (promote layer `L`'s first streamed top-1 expert to a
 permanent bf16 anchor), `--observers PATH`,
-`--ple-host-table auto|PATH` (opt in to host-resident n-gram/PLE offload;
-default `ple_mode: "off"`, i.e. the table stays on the device), `--no-thinking`,
-`--max-new-tokens`.
+`--ple-host-table auto|PATH` (opt in to host-resident n-gram/PLE offload: `auto`
+moves the checkpoint's own rows into host DRAM, a `PATH` safetensors table
+overrides them; default `ple_mode: "off"`, i.e. the table stays on the device),
+`--no-thinking`, `--max-new-tokens`.
 
 ## API
 

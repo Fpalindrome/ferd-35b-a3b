@@ -182,11 +182,13 @@ def _senate_refine(
     one graph would backprop through a freed graph at step 2. Each step
     therefore re-runs a grad-enabled ``forward_layer`` over ``_REFINE_TOKENS`` of
     that layer's own cached calibration stream, then takes one SGD step. When the
-    senate declines (single-band config, stock router) the loss is ``None`` and
-    the pass is a reported no-op. The forward advances the session memories
-    (``rel_mem``, ``ema_win``) on the calibration stream; ``rel_mem_base`` — the
-    base alliance prior — is never written. The router's prior train/eval mode is
-    restored.
+    senate declines (single-band config) the loss is ``None`` and the pass is a
+    reported no-op. Refinement requires Luhmann routing: under a ``stock_router``
+    config ``forward_layer`` raises ``ValueError`` before the senate is even
+    consulted, and calibration has no stock mode to decline into. The forward
+    advances the session memories (``rel_mem``, ``ema_win``) on the calibration
+    stream; ``rel_mem_base`` — the base alliance prior — is never written. The
+    router's prior train/eval mode is restored.
     """
     record = {"steps_run": 0, "loss_start": None, "loss_end": None}
     streams = {L: pairs[L][0].to(torch.float32) for L in sorted(pairs)}

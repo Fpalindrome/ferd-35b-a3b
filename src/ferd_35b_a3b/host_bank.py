@@ -504,10 +504,17 @@ class ExpertBank:
         for i in range(len(self._prefetch) - 1, -1, -1):
             if self._prefetch[i][0] == key:
                 _key, staged, event = self._prefetch.pop(i)
-                if event is not None:
-                    # The copy was enqueued on the prefetch stream; order the
-                    # consuming stream behind it before anyone reads the slot.
-                    torch.cuda.current_stream().wait_event(event)
+                if staged.is_cuda:
+                    consumer = torch.cuda.current_stream()
+                    if event is not None:
+                        # The copy was enqueued on the prefetch stream; order the
+                        # consuming stream behind it before anyone reads the slot.
+                        consumer.wait_event(event)
+                    # Cross-stream lifetime: the block was allocated on the
+                    # prefetch stream's pool. record_stream keeps the caching
+                    # allocator from handing that block back to the prefetch
+                    # stream while this stream's read is still queued.
+                    staged.record_stream(consumer)
                 return staged
         return None
 
