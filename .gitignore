@@ -6,3 +6,5 @@ pairs_v2/
 .sdd-bin/
 *.egg-info/
 build/
+offload/
+data/

@@ -73,6 +73,11 @@ poles, signatures, `W_q`/`W_id`, margin `m` and `rel_mem_base`),
 `checkpoints/` directory exists (override with `--observers PATH`); without it
 the router runs uncalibrated and `/status` says so.
 
+Checkpoints bigger than VRAM + host RAM still calibrate: `--load auto`
+(the default) spreads them over GPU, RAM and a disk offload folder
+(`--offload-dir`, ceilings `--gpu-budget` / `--ram-budget` GiB); `--load bf16`
+keeps the old full-GPU-resident load for boxes with a card that fits it.
+
 CPU-only smokes, in case you have no GPU or no download:
 
 ```bash
