@@ -78,7 +78,7 @@ class FerdConfig:
     senate_margin: float = 0.2
     senate_loss_coef: float = 0.01
 
-    # Memory hierarchy budgets.
+    # Memory hierarchy budgets, binary units: *_gb is GiB (2**30 bytes), *_mib is MiB (2**20).
     vram_reserve_mib: int = 1536
     host_pin_budget_gb: float = 16.0
     host_pin_hard_cap_gb: float = 24.0

@@ -48,6 +48,76 @@ def test_pinned_tier_roundtrip():
     assert torch.equal(tier.load(1), unpack_int4(*pack_int4(w)).to(torch.bfloat16))
     with pytest.raises(KeyError): tier.load(2)
 
+def test_pin_guard_counts_anchors_against_capacity():
+    cap = 2 * 64 * 4                          # two 256-byte anchors fill the budget
+    cache = VramLruCache(cap)
+    cache.pin((0, 0), _slot()); cache.pin((0, 1), _slot())
+    with pytest.raises(ValueError, match="anchor exceeds VRAM budget"):
+        cache.pin((0, 2), _slot())            # third anchor would over-commit
+    s = cache.stats()
+    assert s["pinned_bytes"] == cap and s["resident_bytes"] == cap
+
+def test_put_raises_when_anchors_leave_no_room():
+    cap = 2 * 64 * 4
+    cache = VramLruCache(cap)
+    cache.pin((0, 0), _slot()); cache.pin((0, 1), _slot())
+    with pytest.raises(ValueError, match="cache over capacity: pinned anchors leave no room"):
+        cache.put((0, 2), _slot())            # never silently settle over capacity
+
+def test_reinsert_of_resident_key_neither_evicts_nor_double_charges():
+    cap = 3 * 64 * 4
+    cache = VramLruCache(cap)
+    for e in range(3): cache.put((0, e), _slot())
+    cache.put((0, 0), _slot())                # replace in place
+    assert cache.stats()["evictions"] == 0 and cache.stats()["resident_bytes"] == cap
+    cache.pin((0, 0), _slot())                # hot entry -> anchor: already inside capacity
+    assert cache.stats()["pinned_bytes"] == 64 * 4 and cache.stats()["evictions"] == 0
+
+def test_int4_odd_width_pads_and_trims_exactly():
+    # absmax 7 -> scale 1.0, so an integer lattice round-trips bit-exactly.
+    w = torch.tensor([[7., -6., 5., -4., 3., -2., 1.]])
+    packed, scale = pack_int4(w)
+    assert packed.shape == (1, 4)             # 7 columns -> 4 bytes, one pad nibble
+    rec = unpack_int4(packed, scale)
+    assert torch.equal(rec[0, :7], w[0]) and rec[0, 7].item() == 0.0
+    tier = PinnedExpertTier(FerdConfig(), n_experts=2, dim=7)
+    wide = torch.tensor([[7., -6., 5., -4., 3., -2., 1.],
+                         [-7., 6., -5., 4., -3., 2., -1.],
+                         [0., 0., 0., 0., 0., 0., 7.]])
+    tier.store(1, wide)
+    assert tier.load(1).shape == (3, 7)
+    assert torch.equal(tier.load(1), wide.to(torch.bfloat16))   # pad nibble never leaks
+
+def test_budget_fields_are_binary_gib():
+    tier = PinnedExpertTier(FerdConfig(), n_experts=256, dim=3 * 2048 * 512)
+    assert tier.budget_bytes == int(16 * 2**30)     # 16 GiB budget < 24 GiB hard cap
+    capped = PinnedExpertTier(FerdConfig(host_pin_budget_gb=64.0),
+                              n_experts=256, dim=3 * 2048 * 512)
+    assert capped.budget_bytes == int(24 * 2**30)   # hard cap wins above 24 GiB
+
+def test_all_stock_tiers_fit_the_default_host_pin_budget():
+    cfg = FerdConfig()                              # 0.375 GiB/layer x 40 = 15.0 GiB
+    bank = ExpertBank(cfg, mem_info=lambda: (24 * 2**30, 24 * 2**30), device="cpu")
+    for layer in range(cfg.num_hidden_layers):
+        bank.load(layer, 0, lambda: _slot())
+    assert len(bank._tiers) == cfg.num_hidden_layers
+
+def test_bank_aggregate_host_pin_bound_before_per_tier_guards():
+    cfg = FerdConfig(host_pin_budget_gb=0.5)        # a 0.375 GiB tier passes alone
+    bank = ExpertBank(cfg, mem_info=lambda: (24 * 2**30, 24 * 2**30), device="cpu")
+    bank.load(0, 0, lambda: _slot())                # first tier commits 0.375 GiB
+    with pytest.raises(ValueError, match="host-pin budget exceeded: aggregate"):
+        bank.load(1, 0, lambda: _slot())            # second would commit 0.75 GiB
+    assert len(bank._tiers) == 1 and bank.stats()["host_tier_bytes"] > 0
+
+def test_refused_anchor_strands_no_state():
+    cfg = FerdConfig(vram_reserve_mib=0)
+    slot_bytes = 64 * 4
+    bank = ExpertBank(cfg, mem_info=lambda: (4 * slot_bytes, 8 * slot_bytes), device="cpu")
+    with pytest.raises(ValueError, match="anchor exceeds VRAM budget"):
+        bank.anchor(0, 7, torch.randn(2, 257))      # 1028 B anchor, 1024 B budget
+    assert bank._anchors == {} and bank.stats()["cache"]["pinned_bytes"] == 0
+
 def test_expert_bank_anchor_never_evicted_hot_cache_cold():
     cfg = FerdConfig(vram_reserve_mib=0)          # test needs a tiny usable budget
     slot_bytes = 64 * 4

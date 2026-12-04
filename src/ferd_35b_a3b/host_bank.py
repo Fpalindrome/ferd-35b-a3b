@@ -15,8 +15,16 @@ tiers sized for a single consumer card (8 GB RX 9070 / 24 GB RTX 3090):
   pinned, plus a two-slot prefetch buffer.
 * **Pinned DDR5 host tier** (:class:`PinnedExpertTier`) — every cold expert in
   int4 (:func:`pack_int4`), i.e. ``3 * 2048 * 512 / 2`` = 1.5 MiB each, so all
-  40 x 256 routed experts fit in ≈ **15.0 GiB** of page-locked host RAM, inside
-  the ≤ 24 GiB Windows safe-pin cap and far under the 16 GiB default budget.
+  40 layers x 256 experts = **15.0 GiB** fit the **16 GiB** default
+  ``host_pin_budget_gb`` with ~1 GiB spare, and the 24 GiB Windows safe-pin hard
+  cap is never the binding limit. :class:`ExpertBank` enforces that budget
+  across the whole bank, not per tier: the summed estimate of every tier it
+  creates must stay inside it.
+
+Every budget field is **binary**: a ``*_gb`` config field is GiB (``2**30``
+bytes) and a ``*_mib`` field is MiB (``2**20``). Decimal GB would shrink the
+16 GiB default to 16e9 bytes, which the 15.0 GiB (= 16.11e9 byte) stock cold
+tier does not fit, so every guard here counts ``2**30``.
 
 :class:`ExpertBank` composes the tiers: an anchor is served straight from bf16,
 a hot expert from the cache, and a cold expert is int4-dequantized from pinned
@@ -35,7 +43,7 @@ import torch
 from .config import FerdConfig
 
 _MIB = 2**20
-_GB = 1e9
+_GIB = 2**30
 
 #: Floor on the per-row quantization step, so an all-zero row stays exactly zero.
 _MIN_INT4_STEP = 1e-12
@@ -164,29 +172,40 @@ class VramLruCache:
         """Insert an anchor and drop cold entries to make room for it.
 
         Raises:
-            ValueError: the anchor alone does not fit the VRAM budget.
+            ValueError: this anchor together with the anchors already held would
+                over-commit the VRAM budget. The guard runs before anything is
+                inserted, so a refused anchor leaves the cache untouched.
         """
         nbytes = _hot_bytes(weight)
-        if nbytes > self.capacity_bytes:
+        held = self._pinned_bytes
+        if key in self._pinned:  # re-pinning must not count the old copy twice
+            held -= _hot_bytes(self._weights[key])
+        if held + nbytes > self.capacity_bytes:
             raise ValueError(
-                f"anchor exceeds VRAM budget: {nbytes} > {self.capacity_bytes} bytes"
+                f"anchor exceeds VRAM budget: {held + nbytes} > {self.capacity_bytes} bytes"
             )
-        self._replace(key, weight, pinned=True)
+        if key in self._weights:
+            self._drop(key)
+        self._insert(key, weight, pinned=True)
         self._evict_to_fit(0)
 
     def put(self, key: _Key, weight: torch.Tensor) -> None:
         """Insert a hot weight, evicting the least recently used non-anchor.
 
         Raises:
-            ValueError: the weight alone does not fit the VRAM budget.
+            ValueError: the weight alone does not fit the VRAM budget, or pinned
+                anchors leave no evictable room for it.
         """
         nbytes = _hot_bytes(weight)
         if nbytes > self.capacity_bytes:
             raise ValueError(
                 f"expert exceeds VRAM capacity: {nbytes} > {self.capacity_bytes} bytes"
             )
+        pinned = key in self._pinned
+        if key in self._weights:
+            self._drop(key)  # a replacement already owns its bytes; do not evict twice
         self._evict_to_fit(nbytes)
-        self._replace(key, weight, pinned=key in self._pinned)
+        self._insert(key, weight, pinned=pinned)
 
     def get(self, key: _Key) -> torch.Tensor | None:
         """Return the resident weight for ``key`` and mark it most recently used."""
@@ -214,10 +233,8 @@ class VramLruCache:
             "pinned_bytes": self._pinned_bytes,
         }
 
-    def _replace(self, key: _Key, weight: torch.Tensor, pinned: bool) -> None:
-        """(Re)insert ``weight`` at the most-recently-used end of the LRU order."""
-        if key in self._weights:
-            self._drop(key)
+    def _insert(self, key: _Key, weight: torch.Tensor, pinned: bool) -> None:
+        """Insert an absent ``key`` at the most-recently-used end of the LRU order."""
         self._weights[key] = weight
         self._resident_bytes += _hot_bytes(weight)
         if pinned:
@@ -225,7 +242,13 @@ class VramLruCache:
             self._pinned_bytes += _hot_bytes(weight)
 
     def _evict_to_fit(self, needed: int) -> None:
-        """Evict least recently used non-anchors until ``needed`` more bytes fit."""
+        """Evict least recently used non-anchors until ``needed`` more bytes fit.
+
+        Raises:
+            ValueError: only anchors remain and the cache is still over capacity.
+                Settling for an over-committed tier would move the failure to the
+                next VRAM allocation, where it looks like a torch OOM.
+        """
         while self._resident_bytes + needed > self.capacity_bytes:
             for key in self._weights:
                 if key not in self._pinned:
@@ -233,7 +256,10 @@ class VramLruCache:
                     self._evictions += 1
                     break
             else:
-                return  # only anchors are resident: nothing left to evict
+                raise ValueError(
+                    "cache over capacity: pinned anchors leave no room"
+                    f" ({self._resident_bytes} + {needed} > {self.capacity_bytes} bytes)"
+                )
 
     def _drop(self, key: _Key) -> None:
         weight = self._weights.pop(key)
@@ -248,8 +274,10 @@ class PinnedExpertTier:
 
     The Windows host-pin budget is checked **before** anything is allocated: a
     tier sized past :attr:`budget_bytes` (the smaller of ``host_pin_budget_gb``
-    and the ``host_pin_hard_cap_gb`` safe cap) raises instead of handing the
-    process to the page-fault thrash that unpinned reads cause.
+    and the ``host_pin_hard_cap_gb`` safe cap, both GiB) raises instead of
+    handing the process to the page-fault thrash that unpinned reads cause.
+    :class:`ExpertBank` applies the same budget to the **sum** of its tiers, so
+    this per-tier guard is the floor, not the whole accounting.
     """
 
     def __init__(
@@ -261,12 +289,13 @@ class PinnedExpertTier:
     ):
         self._n_experts = int(n_experts)
         self._dim = int(dim)
-        self.budget_bytes = int(min(cfg.host_pin_budget_gb, cfg.host_pin_hard_cap_gb) * _GB)
+        gib = min(cfg.host_pin_budget_gb, cfg.host_pin_hard_cap_gb)
+        self.budget_bytes = int(gib * _GIB)
         estimate = self._n_experts * self._dim // 2
         if estimate > self.budget_bytes:
             raise ValueError(
                 f"host-pin budget exceeded: {estimate} > {self.budget_bytes} bytes"
-                f" for {self._n_experts} experts x {self._dim} elements"
+                f" ({gib} GiB) for {self._n_experts} experts x {self._dim} elements"
             )
         # Page-locking only pays off across a PCIe link, and needs CUDA to do it.
         self._pin = device != "cpu"
@@ -283,6 +312,10 @@ class PinnedExpertTier:
     def load(self, expert: int) -> torch.Tensor:
         """Dequantize a stored expert as bf16, in its original shape.
 
+        The stored shape trims the codec's pad nibble: an odd row width
+        dequantizes one column wider than it was stored, and that column must not
+        reach the expert as a zero weight.
+
         Raises:
             KeyError: that slot holds no expert. Zero-filled weights would route
                 a real token through a silently dead expert.
@@ -291,7 +324,8 @@ class PinnedExpertTier:
         if slot is None:
             raise KeyError(f"expert {expert} is not in the host-pin tier")
         packed, scale, shape = slot
-        return unpack_int4(packed, scale, dtype=torch.bfloat16).reshape(shape)
+        flat = unpack_int4(packed, scale, dtype=torch.bfloat16)
+        return flat[..., : shape[-1]].reshape(shape)
 
     @property
     def nbytes(self) -> int:
@@ -314,7 +348,11 @@ class ExpertBank:
     from which :meth:`anchor` immediately takes its share: 40 anchors x 6.0 MiB
     ≈ 240 MiB at stock dims. Host tiers are built per layer on first cold read,
     each one budget-guarded for ``num_experts`` x :func:`expert_elems` int4
-    (384 MiB per layer, 15.0 GiB for all 40).
+    (0.375 GiB per layer), and the bank keeps the running **sum**: a tier whose
+    estimate would push the committed total past
+    ``min(host_pin_budget_gb, host_pin_hard_cap_gb)`` GiB is refused, so lazy
+    tier creation can never commit more page-locked RAM than the host budget
+    allows (all 40 stock layers commit 15.0 GiB of the 16 GiB default).
     """
 
     def __init__(
@@ -333,6 +371,9 @@ class ExpertBank:
         self.cfg = cfg
         self.device = device
         self.capacity_bytes = auto_vram_budget(cfg.vram_reserve_mib, mem_info)
+        self.pin_budget_gib = min(cfg.host_pin_budget_gb, cfg.host_pin_hard_cap_gb)
+        self.pin_budget_bytes = int(self.pin_budget_gib * _GIB)
+        self.pin_committed_bytes = 0
         self._cache = VramLruCache(self.capacity_bytes)
         self._tiers: dict[int, PinnedExpertTier] = {}
         self._anchors: dict[_Key, torch.Tensor] = {}
@@ -344,11 +385,18 @@ class ExpertBank:
         The anchor bypasses the int4 codec entirely, so it carries zero
         quantization error, and :meth:`VramLruCache.pin` keeps LRU eviction off
         it: the layer's competence anchor is always readable at zero PCIe cost.
+
+        The cache pins first: if the VRAM budget refuses the anchor, nothing is
+        recorded and no half-anchored tensor is left behind.
+
+        Raises:
+            ValueError: the cache cannot hold this anchor — see
+                :meth:`VramLruCache.pin`.
         """
         key = (int(layer), int(expert))
         anchor = self._to_device(weight)
-        self._anchors[key] = anchor
         self._cache.pin(key, anchor)
+        self._anchors[key] = anchor
         return anchor
 
     def load(self, layer: int, expert: int, weight_fn: Callable[[], torch.Tensor]) -> torch.Tensor:
@@ -404,8 +452,24 @@ class ExpertBank:
         }
 
     def _tier(self, layer: int) -> PinnedExpertTier:
+        """Return the layer's host tier, creating it under the bank-wide budget.
+
+        Raises:
+            ValueError: the int4 estimate of this tier plus the tiers already
+                created would exceed the effective host-pin budget. Each
+                :class:`PinnedExpertTier` only guards itself, so 40 individually
+                affordable layers could still commit several times the budget.
+        """
         tier = self._tiers.get(layer)
         if tier is None:
+            estimate = self.cfg.num_experts * expert_elems(self.cfg) // 2
+            committed = self.pin_committed_bytes + estimate
+            if committed > self.pin_budget_bytes:
+                raise ValueError(
+                    f"host-pin budget exceeded: aggregate {committed} >"
+                    f" {self.pin_budget_bytes} bytes ({self.pin_budget_gib} GiB)"
+                    f" for {len(self._tiers) + 1} layer tiers"
+                )
             tier = PinnedExpertTier(
                 self.cfg,
                 n_experts=self.cfg.num_experts,
@@ -413,6 +477,7 @@ class ExpertBank:
                 device=self.device,
             )
             self._tiers[layer] = tier
+            self.pin_committed_bytes = committed
         return tier
 
     def _pop_prefetch(self, key: _Key) -> torch.Tensor | None:
