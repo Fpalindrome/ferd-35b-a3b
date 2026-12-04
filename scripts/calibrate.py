@@ -16,10 +16,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import warnings
 from pathlib import Path
 
 import torch
+
+# Script-mode bootstrap: ``python scripts/calibrate.py`` must find the package
+# from a bare checkout even when it is not pip-installed (same as
+# run_eval_arm.py and tests/conftest.py).
+_src = str(Path(__file__).resolve().parents[1] / "src")
+if _src not in sys.path:
+    sys.path.insert(0, _src)
 
 from ferd_35b_a3b.config import DEFAULT_MODEL_ID, FerdConfig
 from ferd_35b_a3b.luhmann import LuhmannRouter
