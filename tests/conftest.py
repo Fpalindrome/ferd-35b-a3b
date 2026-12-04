@@ -3,7 +3,9 @@ import sys
 
 import pytest
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
+_root = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(_root / "src"))
+sys.path.insert(0, str(_root / "scripts"))
 
 from ferd_35b_a3b.config import FerdConfig
 

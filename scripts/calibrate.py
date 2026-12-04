@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Calibrate the dual-pole observer packs closed-form.
+
+Two paths:
+
+* ``--tiny-debug N`` builds an N-layer :class:`LuhmannRouter` at debug dims and
+  calibrates it on random hidden states — a CPU smoke run of the whole
+  collect → solve → save pipeline, no model download, no GPU.
+* The real path hooks every MoE block of ``--model`` on GPU (hidden states at
+  the MoE input plus the stock gate's softmax probs), replays ``--corpus-file``
+  through it, and calibrates on those per-layer streams. It refuses outright
+  without a visible CUDA device.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import warnings
+from pathlib import Path
+
+import torch
+
+from ferd_35b_a3b.config import DEFAULT_MODEL_ID, FerdConfig
+from ferd_35b_a3b.luhmann import LuhmannRouter
+from ferd_35b_a3b.ridge import calibrate, collect_pairs, save_observers
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="ferd-calibrate",
+        description="Closed-form competence-grounded dual-pole ridge calibration.",
+    )
+    p.add_argument("--model", default=DEFAULT_MODEL_ID)
+    p.add_argument("--calib-tokens", type=int, default=2048,
+                   help="tokens per layer to calibrate on (validated range 2048..4096)")
+    p.add_argument("--competence-alpha", type=float, default=0.5,
+                   help="blend weight on stock router probs vs softmax(clarity), in [0, 1]")
+    p.add_argument("--lam", type=float, default=1.0,
+                   help="ridge penalty (relative to mean squared feature scale)")
+    p.add_argument("--pairs-dir", default="pairs_v2/",
+                   help="directory for the per-layer pairs cache (layer_{L}.safetensors)")
+    p.add_argument("--out-dir", default=".",
+                   help="directory for observers.safetensors, struct_e.pt and the report")
+    p.add_argument("--senate-refine-steps", type=int, default=0,
+                   help="optional 0..3 SGD steps on the senate loss after the closed-form fit")
+    p.add_argument("--corpus-file", default=None,
+                   help="calibration corpus text file (real-model path, required there)")
+    p.add_argument("--seq-len", type=int, default=512,
+                   help="corpus chunk width for forwards and pair streams")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--tiny-debug", type=int, default=0, metavar="N",
+                   help="CPU smoke: N-layer random-hidden-state calibration, no model load")
+    return p.parse_args(argv)
+
+
+def _token_chunks(rows: torch.Tensor, calib_tokens: int, seq_len: int):
+    """Yield the first ``calib_tokens`` rows of ``rows [N, D]`` as ``[1, t, D]``."""
+    rows = rows[:calib_tokens]
+    for start in range(0, rows.shape[0], seq_len):
+        yield rows[start:start + seq_len].unsqueeze(0)
+
+
+def _finish(router: LuhmannRouter, pairs: dict, args: argparse.Namespace) -> int:
+    report = calibrate(
+        router, pairs, args.lam, args.out_dir,
+        senate_refine_steps=args.senate_refine_steps,
+        competence_alpha=args.competence_alpha,
+    )
+    save_observers(router, args.out_dir)
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+def _run_tiny(args: argparse.Namespace) -> int:
+    assert args.tiny_debug >= 1, f"--tiny-debug must be >= 1, got {args.tiny_debug}"
+    cfg = FerdConfig(
+        num_hidden_layers=args.tiny_debug, hidden_size=32, num_experts=16,
+        moe_intermediate_size=8, rank_identity=8, observer_dim=8,
+        local_candidates=8, top_k=4,
+    )
+    router = LuhmannRouter(cfg)
+    router.eval()
+
+    def batches():
+        made = 0
+        while made < args.calib_tokens:
+            yield torch.randn(1, args.seq_len, cfg.hidden_size)
+            made += args.seq_len
+
+    pairs = collect_pairs(
+        router, batches(), args.pairs_dir, args.competence_alpha, args.calib_tokens
+    )
+    return _finish(router, pairs, args)
+
+
+def _run_real(args: argparse.Namespace) -> int:
+    if not torch.cuda.is_available():
+        raise SystemExit(
+            "ferd-calibrate: the real-model calibration path needs a visible CUDA "
+            "device and none is available (CUDA_VISIBLE_DEVICES empty?). Run it on "
+            "the GPU box, or use --tiny-debug N for a CPU smoke run."
+        )
+    if not args.corpus_file:
+        raise SystemExit(
+            "ferd-calibrate: the real-model path needs --corpus-file with the "
+            "calibration corpus text."
+        )
+    from transformers import AutoModelForCausalLM, AutoTokenizer  # GPU path only
+
+    cfg = FerdConfig.from_pretrained(args.model)
+    tokenizer = AutoTokenizer.from_pretrained(args.model)
+    text = Path(args.corpus_file).read_text(encoding="utf-8")
+    ids = tokenizer(text, add_special_tokens=False, return_tensors="pt")["input_ids"]
+
+    model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=torch.bfloat16)
+    model.to("cuda").eval()
+    backbone = getattr(model, "model", model)
+    layers = getattr(backbone, "layers", None)
+    if layers is None or len(layers) != cfg.num_hidden_layers:
+        raise SystemExit(
+            f"ferd-calibrate: expected {cfg.num_hidden_layers} decoder layers in "
+            f"{args.model}, found {0 if layers is None else len(layers)}; cannot hook MoE routing."
+        )
+
+    router = LuhmannRouter(cfg)
+    router.eval()
+    hidden_rows: list[list[torch.Tensor]] = [[] for _ in layers]
+    prob_rows: list[list[torch.Tensor]] = [[] for _ in layers]
+
+    def pre_hook(i: int):
+        def hook(_mod, inputs):
+            hidden_rows[i].append(
+                inputs[0].detach().float().cpu().reshape(-1, cfg.hidden_size)
+            )
+        return hook
+
+    def gate_hook(i: int):
+        def hook(_mod, _inputs, output):
+            logits = output[0] if isinstance(output, tuple) else output
+            prob_rows[i].append(
+                torch.softmax(logits.detach().float(), dim=-1).cpu().reshape(-1, cfg.num_experts)
+            )
+        return hook
+
+    handles = []
+    for i, layer in enumerate(layers):
+        mlp = getattr(layer, "mlp", None)
+        gate = getattr(mlp, "gate", None) if mlp is not None else None
+        if gate is None:
+            for h in handles:
+                h.remove()
+            raise SystemExit(
+                f"ferd-calibrate: decoder layer {i} exposes no .mlp.gate; cannot "
+                "capture the stock router probabilities."
+            )
+        handles.append(mlp.register_forward_pre_hook(pre_hook(i)))
+        handles.append(gate.register_forward_hook(gate_hook(i)))
+
+    try:
+        with torch.no_grad():
+            for start in range(0, ids.shape[1], args.seq_len):
+                model(input_ids=ids[:, start:start + args.seq_len].to("cuda"))
+                got = sum(t.shape[0] for t in hidden_rows[0])
+                if got >= args.calib_tokens:
+                    break
+    finally:
+        for h in handles:
+            h.remove()
+    del model
+
+    x_streams = {
+        L: _token_chunks(torch.cat(hidden_rows[L]), args.calib_tokens, args.seq_len)
+        for L in range(len(layers))
+    }
+    p_streams = {
+        L: _token_chunks(torch.cat(prob_rows[L]), args.calib_tokens, args.seq_len)
+        for L in range(len(layers))
+    }
+    pairs = collect_pairs(
+        router, x_streams, args.pairs_dir, args.competence_alpha,
+        args.calib_tokens, stock_probs_iter=p_streams,
+    )
+    return _finish(router, pairs, args)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if not 2048 <= args.calib_tokens <= 4096:
+        warnings.warn(
+            f"--calib-tokens {args.calib_tokens} is outside the validated "
+            "2048..4096 range; calibration quality may degrade", stacklevel=2
+        )
+    torch.manual_seed(args.seed)
+    if args.tiny_debug > 0:
+        return _run_tiny(args)
+    return _run_real(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

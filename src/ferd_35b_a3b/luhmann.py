@@ -473,12 +473,17 @@ class CompetenceSenate(nn.Module):
         """Band-specialization loss for the stacked reps ``reps [L, r]``.
 
         ``L`` must equal ``cfg.num_hidden_layers`` and ``r`` ``cfg.observer_dim``
-        (the stack of per-layer ``_last_rep`` captures). ``None`` in eval mode;
-        otherwise the mean over cross-band pairs of
-        ``relu(cos − cfg.senate_margin)`` scaled by the senate attention ``L0``.
+        (the stack of per-layer ``_last_rep`` captures). ``None`` in eval mode,
+        and ``None`` when the config has a single depth band (e.g. a 4-layer
+        debug config: all ``num_hidden_layers <= 10`` layers are ``syntactic``),
+        where the cross-band mask is empty and the mean would be NaN. Otherwise
+        the mean over cross-band pairs of ``relu(cos − cfg.senate_margin)``
+        scaled by the senate attention ``L0``.
         """
         if not self.training:
             return None
+        if not bool(self.cross_mask.any()):
+            return None                             # single-band config: no pairs
         r = reps.shape[-1]
         Q = reps @ self.W_q.weight.T
         Kv = torch.cat([reps, self.band_emb], dim=-1) @ self.W_k.weight.T

@@ -33,6 +33,16 @@ def test_senate_loss_grads_reach_dual_poles(full_cfg):
     assert router.packs[0].a_pos.grad is not None
     assert router.senate.W_q.weight.grad is not None
 
+def test_senate_returns_none_for_single_band_config(tiny_cfg):
+    # 4-layer configs are all one depth band: the cross-band mask is empty and
+    # the mean over it would be NaN, so the senate must decline instead.
+    senate = CompetenceSenate(tiny_cfg); senate.train()
+    assert senate(torch.randn(4, tiny_cfg.observer_dim)) is None
+    router = LuhmannRouter(tiny_cfg); router.train()
+    for L in range(tiny_cfg.num_hidden_layers):
+        router.forward_layer(L, torch.randn(1, 2, tiny_cfg.hidden_size))
+    assert router.senate_loss() is None
+
 def test_senate_none_at_eval_router(full_cfg):
     full_cfg.local_candidates = 8
     router = LuhmannRouter(full_cfg); router.eval()
