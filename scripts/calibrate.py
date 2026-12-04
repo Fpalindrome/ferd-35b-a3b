@@ -60,6 +60,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--seq-len", type=int, default=512,
                    help="corpus chunk width for forwards and pair streams")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--load", choices=("auto", "bf16"), default="auto",
+                   help="real-path checkpoint placement: auto = accelerate "
+                        "device_map across GPU, host RAM and --offload-dir "
+                        "(disk), the only way a checkpoint larger than VRAM+"
+                        "RAM survives; bf16 = full GPU-resident (needs a GPU "
+                        "bigger than the checkpoint)")
+    p.add_argument("--offload-dir", default="offload/",
+                   help="accelerate disk-offload directory for --load auto")
+    p.add_argument("--gpu-budget", type=int, default=22, metavar="GiB",
+                   help="device_map ceiling for the CUDA device (--load auto)")
+    p.add_argument("--ram-budget", type=int, default=48, metavar="GiB",
+                   help="device_map ceiling for host RAM (--load auto)")
     p.add_argument("--tiny-debug", type=int, default=0, metavar="N",
                    help="CPU smoke: N-layer random-hidden-state calibration, no model load")
     return p.parse_args(argv)
@@ -77,6 +89,47 @@ def _refuse(message: str) -> int:
     promises: ``2`` for every refused precondition, never the default ``1``."""
     print(message, file=sys.stderr)
     return 2
+
+
+def _load_model(args: argparse.Namespace):
+    """Tokenizer + checkpoint for the real path, placed per ``--load``.
+
+    ``auto`` lets accelerate spread the checkpoint over the GPU, host RAM and
+    ``--offload-dir`` (disk) — a 35B-class checkpoint does not fit in the VRAM
+    plus RAM of a workstation, and loading it all-resident would OOM before
+    the first forward. ``bf16`` keeps the old all-on-GPU behavior for boxes
+    with a card big enough for the whole thing.
+    """
+    from transformers import AutoModelForCausalLM, AutoTokenizer  # GPU path only
+
+    tokenizer = AutoTokenizer.from_pretrained(args.model)
+    if args.load == "bf16":
+        model = AutoModelForCausalLM.from_pretrained(args.model,
+                                                     torch_dtype=torch.bfloat16)
+        model.to("cuda")
+    else:
+        model = AutoModelForCausalLM.from_pretrained(
+            args.model,
+            torch_dtype=torch.bfloat16,
+            device_map="auto",
+            max_memory={"cuda": f"{args.gpu_budget}GiB", "cpu": f"{args.ram_budget}GiB"},
+            offload_folder=args.offload_dir,
+        )
+    return tokenizer, model.eval()
+
+
+def _decoder_layers(model) -> list:
+    """Locate the decoder layer list across wrapper shapes (ForCausalLM keeps
+    it at ``model.layers``; multimodal wrappers nest it under
+    ``language_model``)."""
+    backbone = getattr(model, "model", model)
+    for cand in (getattr(backbone, "layers", None),
+                 getattr(getattr(backbone, "language_model", None), "layers", None),
+                 getattr(getattr(model, "language_model", None), "layers", None)):
+        if cand is not None:
+            return list(cand)
+    raise ValueError(
+        "no decoder layer list under model.layers / model.language_model.layers")
 
 
 def _finish(router: LuhmannRouter, pairs: dict, args: argparse.Namespace) -> int:
@@ -124,27 +177,24 @@ def _run_real(args: argparse.Namespace) -> int:
             "ferd-calibrate: the real-model path needs --corpus-file with the "
             "calibration corpus text."
         ))
-    from transformers import AutoModelForCausalLM, AutoTokenizer  # GPU path only
-
     cfg = FerdConfig.from_pretrained(args.model)
     try:
-        tokenizer = AutoTokenizer.from_pretrained(args.model)
+        tokenizer, model = _load_model(args)
         text = Path(args.corpus_file).read_text(encoding="utf-8")
         ids = tokenizer(text, add_special_tokens=False, return_tensors="pt")["input_ids"]
-        model = AutoModelForCausalLM.from_pretrained(args.model,
-                                                    torch_dtype=torch.bfloat16)
-        model.to("cuda").eval()
     except (OSError, ValueError) as err:   # tokenizer / checkpoint / device load
         raise SystemExit(_refuse(          # failure, not a transformers traceback
             f"ferd-calibrate: cannot load {args.model}: {err} — pass --model a "
             "checkpoint that is cached or reachable."
         )) from err
-    backbone = getattr(model, "model", model)
-    layers = getattr(backbone, "layers", None)
-    if layers is None or len(layers) != cfg.num_hidden_layers:
+    try:
+        layers = _decoder_layers(model)
+    except ValueError as err:
+        layers = []
+    if len(layers) != cfg.num_hidden_layers:
         raise SystemExit(_refuse(
             f"ferd-calibrate: expected {cfg.num_hidden_layers} decoder layers in "
-            f"{args.model}, found {0 if layers is None else len(layers)}; cannot hook MoE routing."
+            f"{args.model}, found {len(layers)}; cannot hook MoE routing."
         ))
 
     router = LuhmannRouter(cfg)
@@ -181,10 +231,11 @@ def _run_real(args: argparse.Namespace) -> int:
         handles.append(mlp.register_forward_pre_hook(pre_hook(i)))
         handles.append(gate.register_forward_hook(gate_hook(i)))
 
-    try:
+    in_device = model.get_input_embeddings().weight.device  # device_map may park
+    try:                                                   # embeddings off-GPU
         with torch.no_grad():
             for start in range(0, ids.shape[1], args.seq_len):
-                model(input_ids=ids[:, start:start + args.seq_len].to("cuda"))
+                model(input_ids=ids[:, start:start + args.seq_len].to(in_device))
                 got = sum(t.shape[0] for t in hidden_rows[0])
                 if got >= args.calib_tokens:
                     break

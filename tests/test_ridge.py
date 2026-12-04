@@ -1,5 +1,6 @@
 import json, math, os, subprocess, sys, torch, pytest
 from pathlib import Path
+from types import SimpleNamespace
 from ferd_35b_a3b.config import FerdConfig
 from ferd_35b_a3b.luhmann import LuhmannRouter
 from ferd_35b_a3b.ridge import (
@@ -326,3 +327,89 @@ def test_calibrate_cli_model_load_failure_exits_2(tmp_path, monkeypatch, capsys)
     err = capsys.readouterr().err
     assert exc.value.code == 2
     assert "nowhere/nope" in err and "Traceback" not in err
+
+# --- calibrate CLI: memory-feasible checkpoint loading (--load auto|bf16) ---
+
+def _calibrate_cli():
+    import calibrate
+    return calibrate
+
+
+def test_cli_load_auto_uses_device_map_and_disk_offload(tmp_path, monkeypatch):
+    import transformers, torch as t
+    cli = _calibrate_cli()
+    seen = {}
+
+    class FakeModel:
+        def to(self, device):
+            seen["to"] = device
+            return self
+
+        def eval(self):
+            return self
+
+    def fake_model_fp(cls, model_id, **kw):
+        seen["model_kwargs"] = kw
+        return FakeModel()
+
+    def fake_tok_fp(cls, model_id, **kw):
+        return SimpleNamespace(id=model_id)
+
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained",
+                        classmethod(fake_model_fp))
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained",
+                        classmethod(fake_tok_fp))
+    args = cli.parse_args(["--model", "M", "--corpus-file", "c.txt",
+                           "--load", "auto", "--offload-dir", str(tmp_path / "off")])
+    tok, model = cli._load_model(args)
+    kw = seen["model_kwargs"]
+    assert kw["device_map"] == "auto"
+    assert kw["torch_dtype"] is t.bfloat16
+    assert kw["offload_folder"] == str(tmp_path / "off")
+    assert set(kw["max_memory"]) == {"cuda", "cpu"}
+    assert "to" not in seen  # auto mode must NOT force the whole model onto one device
+
+
+def test_cli_load_bf16_moves_whole_model_to_cuda(monkeypatch):
+    import transformers
+    cli = _calibrate_cli()
+    seen = {}
+
+    class FakeModel:
+        def to(self, device):
+            seen["to"] = device
+            return self
+
+        def eval(self):
+            return self
+
+    def fake_model_fp(cls, mid, **kw):
+        seen["model_kwargs"] = kw
+        return FakeModel()
+
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained",
+                        classmethod(fake_model_fp))
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained",
+                        classmethod(lambda cls, mid, **kw: SimpleNamespace(id=mid)))
+    args = cli.parse_args(["--model", "M", "--corpus-file", "c.txt", "--load", "bf16"])
+    tok, model = cli._load_model(args)
+    assert seen["to"] == "cuda"
+    assert "device_map" not in seen["model_kwargs"]
+
+
+def test_cli_load_defaults_to_auto():
+    cli = _calibrate_cli()
+    assert cli.parse_args([]).load == "auto"
+
+
+def test_decoder_layers_resolution_variants():
+    cli = _calibrate_cli()
+    L = ["layer0", "layer1"]
+    for shape in (
+        SimpleNamespace(model=SimpleNamespace(layers=L)),                          # ForCausalLM
+        SimpleNamespace(model=SimpleNamespace(language_model=SimpleNamespace(layers=L))),  # multimodal wrapper
+        SimpleNamespace(language_model=SimpleNamespace(layers=L)),
+    ):
+        assert cli._decoder_layers(shape) == L
+    with pytest.raises(ValueError, match="no decoder layer list"):
+        cli._decoder_layers(SimpleNamespace())
