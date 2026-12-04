@@ -1,7 +1,14 @@
+import os
 import pathlib
 import sys
 
 import pytest
+
+# The suite must never see a GPU. An empty ``CUDA_VISIBLE_DEVICES`` is *ignored*
+# by the CUDA runtime on Windows (torch still reports the RTX 3090), so the
+# suite pins the variable to ``-1`` — before any test module imports torch — and
+# ``tests/test_e2e.py`` asserts that no CUDA is reachable in the test process.
+os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
 
 _root = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_root / "src"))

@@ -1,0 +1,184 @@
+# ferd-35b-a3b
+
+V4 Luhmannian MoE router (HGL-PPV) for **`Qwen/Qwen4-35B-A3B`**. Every MoE
+layer carries an *observer* that marks and unmarks its 256 experts, screens a
+Top-40 committee, and elects the top-8 it dispatches — while the model weights
+themselves live on host DDR5 in a hybrid-precision hierarchy that fits a 24 GB
+consumer card. A bit-exact switch back to the native top-8 router keeps the
+ablation ladder honest.
+
+Backbone constants are read from the HF config (`FerdConfig.from_pretrained`,
+falling back to the locked 40-layer / 256-expert / 2048-hidden defaults):
+`top_k = 8`, `moe_intermediate_size = 512`, 3:1 Gated DeltaNet : Qwen Sparse
+Attention, `ngram_vocab_size_base = 10_000_000`, `ple_embed_dim = 2048`,
+dtype `bfloat16`.
+
+## What is in the box
+
+| Module | Role |
+| --- | --- |
+| `config.py` | Single source of truth for dims, router hyperparameters and memory budgets (stdlib only, so CLIs build a config without torch). |
+| `luhmann.py` | `LuhmannObserverPack` (dual poles `a_pos`/`a_neg`, clarity `d_e = ⟨s_pos W_q, u_e⟩ − β_neg·⟨s_neg W_q, u_e⟩`, resonance gate / operational silence, Stage A competence screen, Stage B1 peer election with stance repulsion, two-timescale `rel_mem`), `LuhmannRouter` (per-layer routing, irritation coupling, `reset_session`, stock-router parity), `CompetenceSenate` (training-only cross-band specialization loss). |
+| `host_bank.py` | `ExpertBank`: bf16 layer anchors → VRAM LRU hot tier → pinned int4 host tier, all budget-guarded before allocation. |
+| `ple_offload.py` | `PleHostTable` + `ngram_ids`: the n-gram/PLE embedding table stays in host DRAM; only gathered `[B, T, 2048]` blocks cross PCIe. |
+| `ridge.py` | Closed-form dual-pole ridge calibration (`collect_pairs` → `calibrate` → `save_observers` / `load_observers`), float32 throughout. |
+| `scripts/calibrate.py` | Calibration CLI: one corpus pass caches `(X, Y_pos, Y_neg)` per layer, then one `[H, H]` solve per pole. |
+| `scripts/run_eval_arm.py` | Atomic per-arm eval ladder with the offline verdict gate and GPU/host guards. |
+| `scripts/chat.py` | Streaming chat REPL with live `tok/s`, silence and cache telemetry. |
+
+## Install
+
+```bash
+make install            # python -m pip install -e ".[hf]"
+```
+
+Python ≥ 3.11. `torch` + `safetensors` are required; `transformers` (the
+`[hf]` extra) is only needed on the real model paths — the CPU smokes and the
+whole test suite run without ever loading a checkpoint.
+
+## Test (no GPU, no network)
+
+```bash
+make test               # CUDA_VISIBLE_DEVICES="" python -m pytest -q
+```
+
+The suite is GPU-free by construction: `tests/conftest.py` pins
+`CUDA_VISIBLE_DEVICES=-1` before torch is imported (an *empty* value is ignored
+by the CUDA runtime on Windows, so it is not enough on its own), and
+`tests/test_e2e.py` asserts `not torch.cuda.is_available()` in the test
+process. VRAM probes are injected lambdas; `ExpertBank` refuses to call
+`torch.cuda.mem_get_info` on the CPU path.
+
+## Quickstart
+
+```bash
+# 1. Calibrate the dual poles (~30 s): one corpus pass, then a closed-form solve.
+python scripts/calibrate.py --corpus-file corpus.txt --calib-tokens 2048 \
+    --competence-alpha 0.5 --lam 1.0 --pairs-dir pairs_v2/ --out-dir checkpoints/
+
+# 2. Evaluate the arms and apply the verdict gate.
+python scripts/run_eval_arm.py --arm stock_top8 --out-dir results/ \
+    --bench-runner "python bench.py --arm {arm}" --ctx-len 32768 --verdict
+python scripts/run_eval_arm.py --arm all --out-dir results/ \
+    --bench-runner "python bench.py --arm {arm}" --ctx-len 32768 --verdict
+
+# 3. Chat. checkpoints/observers.safetensors is picked up automatically.
+python scripts/chat.py --vram-budget auto
+```
+
+`calibrate.py` writes `checkpoints/observers.safetensors` (every layer's
+poles, signatures, `W_q`/`W_id`, margin `m` and `rel_mem_base`),
+`struct_e.pt` and `calibration_report.json`. `chat.py` loads that file when the
+`checkpoints/` directory exists (override with `--observers PATH`); without it
+the router runs uncalibrated and `/status` says so.
+
+CPU-only smokes, in case you have no GPU or no download:
+
+```bash
+python scripts/calibrate.py   --tiny-debug 4  --out-dir tmp/          # calibration plumbing
+python scripts/run_eval_arm.py --arm all --dry-run-tiny 64 --verdict  # all five arms, route→metrics→gate
+python scripts/chat.py        --dry-run --prompt hello               # make smoke
+```
+
+## Ablation arms
+
+`--arm` takes one of these, or `all` (one subprocess per arm, parent
+environment untouched):
+
+| Arm | Config | Isolates |
+| --- | --- | --- |
+| `stock_top8` | `stock_router = True` | Bit-exact native top-8 routing; no gate, screen, election or memory writes. |
+| `luhmann_v4_committee40` | defaults | The full V4 stack: Top-40 committee, peer election, repulsion, alliance memory. |
+| `luhmann_v4_silent_gate` | `resonance_threshold = 0.05` | Selective resonance: tokens under the clarity threshold dispatch no routed experts. |
+| `luhmann_first_order` | `local_candidates = 8` | Second-order peer election vs. a first-order screen. |
+| `random8` | `expert_selection = "random"` | Random 8-of-256 dispatch with the observers still scoring — separates routing quality from observer activity. |
+
+Metrics land in `results/<arm>.json`, written temp-file + `os.replace`, so a
+crashed arm never leaves a half-written file. `--verdict` then applies the
+offline gate: `ppl ≤ 1.08 × stock_ppl`, `h_mean ≥ 0.85`, `stance_cos ≤ 0.30`,
+`peak_mib ≤ 20480`; a failing gate exits 1, and every bench is gated against
+its own `stock_ppl` baseline.
+
+## Memory tiers (binary units: GiB = 2³⁰, MiB = 2²⁰)
+
+At stock dims one routed expert is `3 × 2048 × 512` = 3.15 M elements —
+6.0 MiB in bf16, 1.5 MiB in int4.
+
+| Tier | Residence | Stock size | Budget knob |
+| --- | --- | --- | --- |
+| Layer competence anchors (bf16, 1 expert/layer) | VRAM, LRU-pinned, never evicted, zero quantization error | 40 × 6.0 MiB = **240 MiB** | charged to the hot tier |
+| Hot experts (bf16 LRU + 2-slot prefetch) | VRAM | `free VRAM − vram_reserve_mib` | `--vram-budget auto` / `cfg.vram_reserve_mib = 1536` |
+| Cold experts (int4 + per-row scale) | page-locked host DDR5 | 256 × 1.5 MiB = 0.375 GiB/layer → **15.0 GiB** for all 40 layers (≈ +120 MiB of float32 row scales) | `cfg.host_pin_budget_gb = 16.0`, hard-capped by `host_pin_hard_cap_gb = 24.0` |
+| PLE / n-gram embedding table | host DDR5; pageable at stock size | 10,000,000 × 2048 bf16 = 40.96 GB (38.1 GiB) → over the pin cap, so `ple_mode = "paged"` | estimated before allocation in `chat.py` |
+| Observers + memories | VRAM-resident | 2 × 256 × 2048 poles × 40 layers = 160 MiB fp32; `rel_mem` + `rel_mem_base` = 10 MiB each | always resident |
+
+Safety caps, enforced rather than advisory:
+
+- **24 GiB page-lock hard cap.** `ExpertBank` budgets the *sum* of its host
+  tiers against `min(host_pin_budget_gb, host_pin_hard_cap_gb)` and refuses a
+  tier that would breach it; a single tier over budget raises before anything is
+  allocated. `run_eval_arm.py --host-pin-budget-gb` above the cap exits 2.
+  Chat keeps the stock PLE table pageable rather than lifting it into pin
+  territory.
+- **Refuse-without-CUDA.** The real paths never degrade silently:
+  `chat.py` and `calibrate.py` exit 2 when no CUDA device is visible, and
+  `run_eval_arm.py` exits 2 unless `nvidia-smi` reports a card with at most
+  `--gpu-max-used-mib` (default 3000) MiB in use.
+- **Verdict gate** fails closed: missing metrics count as failures.
+
+## `make` targets
+
+| Target | Command |
+| --- | --- |
+| `make install` | `python -m pip install -e ".[hf]"` |
+| `make test` | `CUDA_VISIBLE_DEVICES="" python -m pytest -q` |
+| `make smoke` | `CUDA_VISIBLE_DEVICES="" python scripts/chat.py --dry-run --no-thinking --prompt "hello"` — deterministic 24-token stream plus the status line, no CUDA, no transformers. |
+
+Exit codes across the CLIs: `0` success, `1` verdict FAIL (eval ladder),
+`2` configuration error or refused precondition (missing CUDA, over-cap pin
+budget, busy GPU, bad flag, unreadable checkpoint shape) — always with a
+one-line message on stderr, never a traceback.
+
+## Chat REPL
+
+```
+you> <prompt>            streamed answer, then tok/s / silence / cache line
+/status                  JSON: tok/s, silence_skip_rate, vram_cache_hit_rate,
+                         ple_mode, calibration, router + bank stats
+/new                     LuhmannRouter.reset_session() + fresh conversation
+/save <path>             conversation + status, written atomically
+/quit
+```
+
+Useful flags: `--stock` (bit-exact native routing, observers off),
+`--resonance-threshold τ`, `--vram-budget auto|GiB`,
+`--anchor-layer L` (promote layer `L`'s first streamed top-1 expert to a
+permanent bf16 anchor), `--observers PATH`, `--no-thinking`,
+`--max-new-tokens`.
+
+## API
+
+```python
+import ferd_35b_a3b as ferd
+
+ferd.DEFAULT_MODEL_ID            # "Qwen/Qwen4-35B-A3B"
+cfg = ferd.FerdConfig.from_pretrained()
+router = ferd.LuhmannRouter(cfg)          # + LuhmannObserverPack, CompetenceSenate
+bank = ferd.ExpertBank(cfg, device="cuda")
+ple = ferd.PleHostTable(cfg.ngram_vocab_size_base, cfg.ple_embed_dim, ...)
+
+route = router.forward_layer(L, x, stock_probs=probs, irritation_in=prev,
+                             history_mask=won)
+router.senate_loss()     # training mode only; None at inference
+router.reset_session()   # rel_mem -> rel_mem_base bitwise, counters zeroed
+```
+
+## Determinism
+
+`reset_session()` is the benchmark handle: `rel_mem` returns to the calibrated
+`rel_mem_base` bitwise and the silence counters restart, so a replayed pass
+with the same seed reproduces expert ids and weights exactly
+(`tests/test_e2e.py::test_reset_session_bitwise_replay`). The slower timescales
+— `rel_mem_base`, the `ema_win` win-rate prior and the fitted poles — survive a
+session boundary on purpose. The dry-run chat stream is seeded from
+`sha256(prompt)`, so `make smoke` is stable across processes.
