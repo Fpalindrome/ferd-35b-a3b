@@ -110,14 +110,14 @@ def _load_model(args: argparse.Namespace):
                                               trust_remote_code=args.trust_remote_code)
     if args.load == "bf16":
         model = AutoModelForCausalLM.from_pretrained(args.model,
-                                                     torch_dtype=torch.bfloat16)
+                                                     dtype=torch.bfloat16)
         model.to("cuda")
     else:
         model = AutoModelForCausalLM.from_pretrained(
             args.model,
-            torch_dtype=torch.bfloat16,
+            dtype=torch.bfloat16,
             device_map="auto",
-            max_memory={"cuda": f"{args.gpu_budget}GiB", "cpu": f"{args.ram_budget}GiB"},
+            max_memory={0: f"{args.gpu_budget}GiB", "cpu": f"{args.ram_budget}GiB"},
             offload_folder=args.offload_dir,
         )
     return tokenizer, model.eval()

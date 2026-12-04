@@ -364,9 +364,9 @@ def test_cli_load_auto_uses_device_map_and_disk_offload(tmp_path, monkeypatch):
     tok, model = cli._load_model(args)
     kw = seen["model_kwargs"]
     assert kw["device_map"] == "auto"
-    assert kw["torch_dtype"] is t.bfloat16
+    assert kw["dtype"] is t.bfloat16
     assert kw["offload_folder"] == str(tmp_path / "off")
-    assert set(kw["max_memory"]) == {"cuda", "cpu"}
+    assert set(kw["max_memory"]) == {0, "cpu"}
     assert "to" not in seen  # auto mode must NOT force the whole model onto one device
 
 
