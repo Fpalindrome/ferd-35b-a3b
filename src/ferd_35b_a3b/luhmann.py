@@ -15,8 +15,11 @@ competence screening (``stage_a_scores`` / ``screen``) narrows those experts to 
 local candidate shortlist, and Stage B1 election (``elect``) seats the committee:
 peer endorsement picks a representative, stance repulsion breaks duplicate
 perspectives, and the selected weights carry the stock router's top-``top_k``
-probability mass. Observation update and session reset arrive with their own
-tasks.
+probability mass. Every routed selection then closes the loop two ways:
+:meth:`LuhmannObserverPack.update_ema_win` folds it into the win-rate prior and
+:meth:`LuhmannObserverPack.observe_update` into the alliance memory
+``rel_mem``, and :meth:`LuhmannRouter.reset_session` drops that session layer
+back to the calibrated ``rel_mem_base`` at a session boundary.
 """
 
 from __future__ import annotations
@@ -242,8 +245,9 @@ class LuhmannObserverPack(nn.Module):
         ``scores [B, T, K]`` are the Stage A scores of each candidate slot.
         The election seats ``min(cfg.top_k, K)`` winners:
 
-        * **Peer election.** ``Pc = a_pos[cand] @ W_q.weight.T`` puts each
-          candidate's marked pole in observer space; the normalized Gram
+        * **Peer election.** ``P_all = a_pos @ W_q.weight.T`` puts every
+          expert's marked pole in observer space once, and ``Pc = P_all[cand]``
+          gathers the candidate rows; the normalized Gram
           ``L0_local = Pc Pcᵀ / sqrt(observer_dim)`` is averaged over
           candidate slots into an endorsement score, and the best-endorsed
           candidate is the row's representative (``rep_idx``, ``rep_state``).
@@ -266,8 +270,12 @@ class LuhmannObserverPack(nn.Module):
         # leading dims, so broadcast them onto cand's shape.
         probs = torch.softmax(scores, dim=-1).expand(cand.shape)
 
-        # Peer election inside the shortlist.
-        Pc = self.a_pos[cand] @ self.W_q.weight.T            # [B, T, K, r]
+        # Peer election inside the shortlist. Every expert's marked pole goes to
+        # observer space once (E × r), then only the r-wide rows are gathered at
+        # the candidate slots: gathering [B, T, K, r] beats gathering the H-wide
+        # a_pos rows and matmul-ing them, and scores the identical poles.
+        P_all = self.a_pos @ self.W_q.weight.T               # [E, r]
+        Pc = P_all[cand]                                     # [B, T, K, r]
         L0_local = Pc @ Pc.transpose(-1, -2) / math.sqrt(self.cfg.observer_dim)
         rep_slot = L0_local.mean(dim=-2).argmax(-1)          # [B, T]
         rep_idx = cand.gather(-1, rep_slot.unsqueeze(-1)).reshape(-1)  # [B*T]
@@ -277,8 +285,10 @@ class LuhmannObserverPack(nn.Module):
         ).squeeze(-2)
 
         # Greedy top-k with multiplicative stance repulsion. Stances live in
-        # hidden space; only their cosines matter, so the dimension is free.
-        stance_c = F.normalize(self.a_pos, dim=-1)[cand]     # [B, T, K, H]
+        # hidden space; only their cosines matter, so the dimension is free, and
+        # the normalized table is built once per call and gathered per slot.
+        stance_all = F.normalize(self.a_pos, dim=-1)         # [E, H]
+        stance_c = stance_all[cand]                          # [B, T, K, H]
         h = stance_c.shape[-1]
         k = min(self.cfg.top_k, cand.shape[-1])
         picked = torch.zeros(cand.shape, dtype=torch.bool, device=cand.device)
@@ -306,20 +316,55 @@ class LuhmannObserverPack(nn.Module):
         return ElectResult(expert_idx, weights, rep_idx, rep_state, _norm_entropy(weights))
 
     def update_ema_win(self, expert_idx: torch.Tensor) -> None:
-        """Fold one batch of selections ``expert_idx [B, T, k]`` into ``ema_win``.
+        """Fold one batch of selections ``expert_idx [.., k]`` into ``ema_win``.
 
         ``ema_win <- ema_win * cfg.ema_win_decay + bincount(counts per token)``:
         every assignment slot contributes ``1 / expert_idx.numel()``, so
         ``ema_win[e]`` is the decayed share of assignment slots expert ``e`` won
         — batch-, length- and ``k``-invariant, and summing to 1 over experts for a
         fresh buffer. ``ema_win_decay < 1`` lets a long chat forget early wins;
-        ``1.0`` makes the buffer a plain running mean of slot shares.
+        ``1.0`` makes the buffer a plain running mean of slot shares. The shape
+        is ``[.., k]`` with arbitrary leading dims — the router hands it only
+        the routed rows, ``[n_routed, k]`` — since the count flattens them all.
         """
         n = expert_idx.numel()
         if n == 0:
             return                                  # fully silent grid selects nothing
         counts = torch.bincount(expert_idx.reshape(-1), minlength=self.cfg.num_experts)
         self.ema_win.mul_(self.cfg.ema_win_decay).add_(counts.to(self.ema_win.dtype) / n)
+
+    @torch.no_grad()
+    def observe_update(self, votes: torch.Tensor) -> None:
+        """Fold co-observation ``votes [.., E]`` into the alliance memory.
+
+        ``rel_mem <- cfg.gamma_rel * rel_mem + cfg.eta_rel * sym(Vᵀ V)`` with
+        ``V`` the votes flattened to ``[rows, E]``, so the ``E × E`` update is
+        the sum of every row's outer product: experts observed on the same token
+        strengthen their link, and ``gamma_rel < 1`` keeps that link bounded
+        over a long chat instead of growing without limit. ``sym(M) = (M + Mᵀ) / 2``
+        is the symmetrization, so ``rel_mem`` stays exactly symmetric — alliance
+        is a relation, not a direction — and :meth:`stage_a_scores`' affinity
+        term reads the same value in both slots.
+
+        ``votes`` may be hard (one-hot rows of a selection) or soft (probability
+        rows); both reduce to the same co-occurrence sum. This is a streaming
+        memory write, never part of the autograd graph, hence ``no_grad``.
+        """
+        flat = votes.reshape(-1, self.cfg.num_experts).to(self.rel_mem.dtype)
+        m = flat.T @ flat
+        m = (m + m.T) / 2
+        self.rel_mem.mul_(self.cfg.gamma_rel).add_(m, alpha=self.cfg.eta_rel)
+
+    @torch.no_grad()
+    def reset_session(self) -> None:
+        """Restore ``rel_mem`` from ``rel_mem_base`` bitwise.
+
+        The session layer of the two-timescale memory is dropped; the base layer
+        (the calibrated alliance structure, persisted in
+        ``observers.safetensors``) stays untouched, so an eval arm starts from
+        that structure instead of from whatever the previous chat co-observed.
+        """
+        self.rel_mem.copy_(self.rel_mem_base)
 
 
 class LayerRoute(NamedTuple):
@@ -335,7 +380,11 @@ class LayerRoute(NamedTuple):
     weights); the ids of a silent row must never be credited or dispatched.
     ``irritation [B, T]`` is ``I_L``: the normalized entropy of each row's
     renormalized ``weights``, the committee uncertainty handed to the next
-    layer's repulsion.
+    layer's repulsion. A silent row's value is the **pre-zeroing** committee
+    entropy — the election computed it before the resonance gate zeroed that
+    row's weights — so it is not zero there and describes a committee that was
+    never dispatched. Consumers must mask it on ``skipped``, exactly as they
+    mask ``expert_idx``.
     """
 
     expert_idx: torch.Tensor
@@ -372,9 +421,13 @@ class LuhmannRouter(nn.Module):
     ``forward_layer`` runs the full non-stock pipeline: clarity → resonance
     gate → Stage A screen → Stage B1 election, with :meth:`lambda_repulsion`
     setting the election's repulsion strength from the previous layer's
-    irritation. With ``cfg.stock_router`` the observer stack is bypassed
-    entirely and the layer replays the native top-``top_k`` routing
-    bit-exactly — no gate, no screen, no election, no memory updates.
+    irritation. Each routed token's committee is then written back to that
+    layer's memories — ``ema_win`` (win-rate prior) and ``rel_mem`` (alliance
+    memory) — which is what makes the next forward pass a different observer.
+    With ``cfg.stock_router`` the observer stack is bypassed entirely and the
+    layer replays the native top-``top_k`` routing bit-exactly — no gate, no
+    screen, no election, no memory updates. :meth:`reset_session` restores every
+    pack's session memory and zeroes the silence counters.
     """
 
     def __init__(self, cfg: FerdConfig) -> None:
@@ -424,12 +477,17 @@ class LuhmannRouter(nn.Module):
         With ``cfg.stock_router`` set, clarity, the gate, the screen and the
         election are bypassed entirely: the layer replays
         ``stock_probs.topk(top_k)`` renormalized to sum 1, nothing is silent,
-        and no observer memory moves.
+        and no observer memory moves. That mode has no observer path to fall
+        back on, so omitting ``stock_probs`` raises :class:`ValueError`.
         """
         pack = self.packs[layer]
         k = self.cfg.top_k
 
         if self.cfg.stock_router:
+            if stock_probs is None:
+                raise ValueError(
+                    "stock_router requires stock_probs (post-softmax probabilities)"
+                )
             top = torch.topk(stock_probs, k, dim=-1)
             weights = top.values / top.values.sum(dim=-1, keepdim=True)
             skipped = torch.zeros(
@@ -472,9 +530,29 @@ class LuhmannRouter(nn.Module):
         # downstream dispatch must mask on skipped or on the weights.
         weights = res.weights * (~skipped).unsqueeze(-1)
         # Only rows that actually dispatch a routed expert are selection
-        # events: silent rows never feed the win-rate memory.
-        pack.update_ema_win(res.expert_idx[~skipped])
+        # events: silent rows feed neither the win-rate memory nor the alliance
+        # memory. Each routed committee becomes one vote row over all E experts,
+        # so observe_update's outer products strengthen co-dispatched pairs.
+        sel = res.expert_idx[~skipped]                       # [n_routed, k]
+        votes = F.one_hot(sel, self.cfg.num_experts).sum(dim=1).float()
+        pack.observe_update(votes)
+        pack.update_ema_win(sel)
         return LayerRoute(res.expert_idx, weights, skipped, res.entropy)
+
+    def reset_session(self) -> None:
+        """Drop every pack's session memory and zero the router counters.
+
+        ``rel_mem`` returns to ``rel_mem_base`` bitwise in every layer and the
+        silence counters restart: an eval arm or a benchmark pass starts from the
+        calibrated alliance structure rather than from the previous chat's
+        co-observations. ``rel_mem_base``, ``ema_win`` and the parameters are
+        deliberately untouched — the win-rate prior is the slower timescale and
+        survives a session boundary.
+        """
+        for pack in self.packs:
+            pack.reset_session()
+        self._silence_skips = 0
+        self._routed_tokens = 0
 
     def stats(self) -> dict[str, float]:
         """Router counters: ``silence_skips``, ``routed_tokens``, ``silence_skip_rate``."""
