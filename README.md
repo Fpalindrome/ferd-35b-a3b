@@ -55,7 +55,8 @@ process. VRAM probes are injected lambdas; `ExpertBank` refuses to call
 # 1. Calibrate the dual poles (order of tens of seconds): one corpus pass, then
 #    a closed-form solve per pole.
 python scripts/calibrate.py --corpus-file corpus.txt --calib-tokens 2048 \
-    --competence-alpha 0.5 --lam 1.0 --pairs-dir pairs_v2/ --out-dir checkpoints/
+    --competence-alpha 0.5 --lam 1.0 --pairs-dir pairs_v2/ --out-dir checkpoints/ \
+    --trust-remote-code
 
 # 2. Evaluate the arms and apply the verdict gate.
 python scripts/run_eval_arm.py --arm stock_top8 --out-dir results/ \
@@ -64,8 +65,12 @@ python scripts/run_eval_arm.py --arm all --out-dir results/ \
     --bench-runner "python bench.py --arm {arm}" --ctx-len 32768 --verdict
 
 # 3. Chat. checkpoints/observers.safetensors is picked up automatically.
-python scripts/chat.py --vram-budget auto
+python scripts/chat.py --vram-budget auto --trust-remote-code
 ```
+
+`--trust-remote-code` (calibrate + chat) loads the checkpoint's own tokenizer
+implementation; Qwen4-35B-A3B ships its tokenizer as remote code (`tiktoken`
+must be installed), so the flag is required for it.
 
 `calibrate.py` writes `checkpoints/observers.safetensors` (every layer's
 poles, signatures, `W_q`/`W_id`, margin `m` and `rel_mem_base`),

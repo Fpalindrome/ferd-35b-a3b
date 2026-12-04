@@ -413,3 +413,29 @@ def test_decoder_layers_resolution_variants():
         assert cli._decoder_layers(shape) == L
     with pytest.raises(ValueError, match="no decoder layer list"):
         cli._decoder_layers(SimpleNamespace())
+
+def test_cli_tokenizer_trust_remote_code_flag(monkeypatch):
+    import transformers
+    cli = _calibrate_cli()
+    seen = {}
+
+    class FakeModel:
+        def to(self, d): return self
+        def eval(self): return self
+
+    def fake_tok_fp(cls, mid, **kw):
+        seen["tok_kwargs"] = kw
+        return SimpleNamespace(id=mid)
+
+    def fake_model_fp(cls, mid, **kw):
+        return FakeModel()
+
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained",
+                        classmethod(fake_tok_fp))
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained",
+                        classmethod(fake_model_fp))
+    cli._load_model(cli.parse_args(["--model", "M", "--corpus-file", "c.txt"]))
+    assert seen["tok_kwargs"]["trust_remote_code"] is False
+    cli._load_model(cli.parse_args(["--model", "M", "--corpus-file", "c.txt",
+                                    "--trust-remote-code"]))
+    assert seen["tok_kwargs"]["trust_remote_code"] is True

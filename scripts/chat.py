@@ -154,6 +154,9 @@ def build_argparser() -> argparse.ArgumentParser:
                          "stays resident; the tier adds host DRAM. Default: "
                          "table stays device-resident.")
     ap.add_argument("--prompt", default=None, help="one-shot prompt (else REPL)")
+    ap.add_argument("--trust-remote-code", action="store_true",
+                    help="allow the checkpoint's own tokenizer implementation "
+                         "(required for Qwen4-35B-A3B; needs tiktoken)")
     ap.add_argument("--dry-run", action="store_true",
                     help="CPU deterministic stream; no CUDA, no transformers")
     ap.add_argument("--max-new-tokens", type=int, default=32)
@@ -234,7 +237,8 @@ class RealChatSession:
         self.calibration = calibration
         self.stats = StreamingStats()
         self.conv: list[dict] = []
-        self.tokenizer = AutoTokenizer.from_pretrained(args.model)
+        self.tokenizer = AutoTokenizer.from_pretrained(
+            args.model, trust_remote_code=args.trust_remote_code)
         self.model = AutoModelForCausalLM.from_pretrained(
             args.model, torch_dtype=torch.bfloat16).to("cuda").eval()
         backbone = getattr(self.model, "model", self.model)

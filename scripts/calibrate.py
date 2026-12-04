@@ -72,6 +72,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="device_map ceiling for the CUDA device (--load auto)")
     p.add_argument("--ram-budget", type=int, default=48, metavar="GiB",
                    help="device_map ceiling for host RAM (--load auto)")
+    p.add_argument("--trust-remote-code", action="store_true",
+                   help="allow the checkpoint's own tokenizer implementation "
+                        "(required for Qwen4-35B-A3B, which loads its tokenizer "
+                        "from tokenization_qwen4.py and needs tiktoken)")
     p.add_argument("--tiny-debug", type=int, default=0, metavar="N",
                    help="CPU smoke: N-layer random-hidden-state calibration, no model load")
     return p.parse_args(argv)
@@ -102,7 +106,8 @@ def _load_model(args: argparse.Namespace):
     """
     from transformers import AutoModelForCausalLM, AutoTokenizer  # GPU path only
 
-    tokenizer = AutoTokenizer.from_pretrained(args.model)
+    tokenizer = AutoTokenizer.from_pretrained(args.model,
+                                              trust_remote_code=args.trust_remote_code)
     if args.load == "bf16":
         model = AutoModelForCausalLM.from_pretrained(args.model,
                                                      torch_dtype=torch.bfloat16)
