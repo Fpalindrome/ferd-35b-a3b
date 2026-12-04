@@ -1,1 +1,8 @@
+__pycache__/
+.pytest_cache/
+results/
+pairs_v2/
+.superpowers/
 .sdd-bin/
+*.egg-info/
+build/

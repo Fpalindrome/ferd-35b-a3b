@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ferd-35b-a3b"
+version = "0.4.0"
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.7",
+    "safetensors>=0.5",
+]
+
+[project.optional-dependencies]
+hf = ["transformers>=5.23"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
