@@ -42,7 +42,9 @@ def test_mixed_grid_keeps_dense_route_and_zeroes_silent_rows(tiny_cfg):
     route = router.forward_layer(0, x)
     assert int(route.skipped.sum()) == 1
     assert route.expert_idx.shape == (1, 4, tiny_cfg.top_k)
-    assert route.weights[:, route.skipped[0]].abs().sum() == 0.0
+    assert not bool(route.weights[route.skipped].any())     # silent rows carry no expert mass
+    silent_ids = route.expert_idx[route.skipped]            # [n_silent, top_k]
+    assert int(silent_ids.min()) >= 0                       # real ids, never -1 sentinels
     sums = route.weights[:, ~route.skipped[0]].sum(-1)
     assert torch.allclose(sums, torch.ones_like(sums), atol=1e-6)
     s = router.stats()

@@ -106,9 +106,14 @@ class LayerRoute(NamedTuple):
 
     ``expert_idx [B, T, k]`` (long) and ``weights [B, T, k]`` (float32) are the
     selected experts and their mixing weights; ``skipped [B, T]`` marks the
-    tokens in operational silence, whose tensors are empty (``k == 0``, weights
-    sum to 0) rather than padded with sentinels; ``irritation [B, T]`` is the
-    committee entropy handed to the next layer (zeros until Stage B1 computes it).
+    tokens in operational silence. Empty tensors (``k == 0``, weights sum 0)
+    occur only when the *whole* grid is silent: a partially silent grid stays
+    dense ``[B, T, top_k]`` and its silent rows carry all-zero ``weights`` while
+    ``expert_idx`` still holds ordinary dispatchable ids — never ``-1``
+    sentinels. Consumers must therefore mask on ``skipped`` (or on the zero
+    weights); the ids of a silent row must never be credited or dispatched.
+    ``irritation [B, T]`` is the committee entropy handed to the next layer
+    (zeros until Stage B1 computes it).
     """
 
     expert_idx: torch.Tensor
@@ -157,27 +162,27 @@ class LuhmannRouter(nn.Module):
         pack = self.packs[layer]
         d = pack.clarity(x)
         skipped = pack.resonance_skip(d)
-        routed = ~skipped
-        self._silence_skips += int(skipped.sum())
-        self._routed_tokens += int(routed.sum())
+        skips = int(skipped.sum())                       # the only device->host sync
+        routed_n = skipped.numel() - skips
+        self._silence_skips += skips
+        self._routed_tokens += routed_n
 
         prefix = d.shape[:-1]
         irritation = torch.zeros(prefix, dtype=torch.float32, device=d.device)
-        if not bool(routed.any()):
+        if routed_n == 0:
             # Whole grid in silence: no expert selection is computed at all.
             empty_idx = torch.zeros(prefix + (0,), dtype=torch.long, device=d.device)
             empty_w = torch.zeros(prefix + (0,), dtype=torch.float32, device=d.device)
             return LayerRoute(empty_idx, empty_w, skipped, irritation)
 
-        expert_idx, weights = self._provisional_select(pack, d)
+        expert_idx, weights = self._provisional_select(d)
         # A partially silent grid keeps dense [B, T, top_k] tensors; zeroing the
-        # silent rows' weights leaves those tokens with no routed expert mass.
-        weights = weights * routed.unsqueeze(-1)
+        # silent rows' weights leaves those tokens with no routed expert mass, so
+        # downstream dispatch must mask on skipped or on the weights.
+        weights = weights * (~skipped).unsqueeze(-1)
         return LayerRoute(expert_idx, weights, skipped, irritation)
 
-    def _provisional_select(
-        self, pack: LuhmannObserverPack, d: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def _provisional_select(self, d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Provisional routing: top-``top_k`` of softmax clarity, renormalized.
 
         Task 6 swaps this for the Stage A screen and Stage B1 election (peer
