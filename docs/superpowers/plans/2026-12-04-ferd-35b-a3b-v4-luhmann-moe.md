@@ -242,7 +242,7 @@ def test_tau_skips_unmarked_tokens(tiny_cfg):
     skip = pack.resonance_skip(d)
     assert skip.shape == (2, 3)
     assert not bool(skip[0, 0])
-    assert bool(skip[1, 1]) and bool(skip[0, 1, ]) if False else True  # see next asserts
+    assert bool(skip[1, 1]) and bool(skip[0, 1])
 
 def test_skipped_token_routes_zero_experts(tiny_cfg):
     tiny_cfg.resonance_threshold = 10.0          # force total silence
@@ -254,8 +254,6 @@ def test_skipped_token_routes_zero_experts(tiny_cfg):
     s = router.stats()
     assert s["silence_skips"] == 2 and s["routed_tokens"] == 0 and s["silence_skip_rate"] == 1.0
 ```
-
-(`test_tau_skips_unmarked_tokens`: drop the placeholder line; keep the three skip asserts — reviewer gate.)
 
 - [ ] **Step 2: Verify fail** — `CUDA_VISIBLE_DEVICES="" python -m pytest tests/test_resonance.py -q` → `ImportError: LuhmannRouter` / missing method.
 - [ ] **Step 3: Implement** `resonance_skip`, `LayerRoute`, `LuhmannRouter.__init__` + skip short-circuit in `forward_layer` + counters. Non-skipped rows may run the minimal Task-3-era selection (softmax clarity top-k) until Task 6 replaces it — no dead branches left behind after Task 6.
@@ -587,7 +585,7 @@ def test_senate_none_at_eval_router(full_cfg):
   - `auto_vram_budget(reserve_mib: int, mem_info: Callable[[], tuple[int, int]]) -> int` bytes = `max(0, free_bytes − reserve_mib * 2**20)`; production default `mem_info=torch.cuda.mem_get_info`.
   - `class VramLruCache(capacity_bytes: int)`: `pin(key, tensor)` (anchor, never evicted, counts against capacity at init time only — over-capacity pin raises `ValueError("anchor exceeds VRAM budget")`), `put(key, tensor)` evicts oldest non-pinned until fits (raises `ValueError` if item alone > capacity), `get(key) -> Tensor|None` (LRU touch), `stats() -> dict(hits, misses, hit_rate, evictions, resident_bytes, pinned_bytes)`. Keys `(layer: int, expert: int)`.
   - `class PinnedExpertTier(cfg: FerdConfig, n_experts: int, dim: int)`: int4 store for one layer's cold experts; **budget guard at construction**: estimated `n_experts * dim // 2` bytes; raises `ValueError(f"host-pin budget exceeded: {est} > budget")` before any allocation; respects `cfg.host_pin_budget_gb` and hard cap `cfg.host_pin_hard_cap_gb` (effective budget = `min(budget, hard_cap)`). `store(expert, w)`, `load(expert) -> Tensor [·, D]` (dequantized bf16; unpinned slot returns zeros-filled? NO — raises `KeyError`), `nbytes` property.
-  - `class ExpertBank(cfg, mem_info, device="cpu")`: composes per-layer `PinnedExpertTier`, one global `VramLruCache` (capacity from `auto_vram_budget(cfg.vram_reserve_mib, mem_info)` minus anchor bytes), `anchor(layer, expert, weight)` → pinned cache insert + records `layer._anchor_key`; `load(layer, expert, weight_fn: Callable[[], Tensor]) -> Tensor` returns bf16 tensor on `device`: anchors returned with **zero quantization error** (bf16 direct), cold experts via tier int4 dequant with `pack_int4` on store; prefetch: two-slot LIFO `prefetch(layer, expert, weight_fn)` executes eagerly on CPU (docstring notes CUDA stream + `non_blocking=True` path on GPU device). `stats() -> dict` incl. cache stats + tier bytes.
+  - `class ExpertBank(cfg, mem_info, device="cpu")`: composes per-layer `PinnedExpertTier`, one global `VramLruCache` (capacity from `auto_vram_budget(cfg.vram_reserve_mib, mem_info)` minus anchor bytes), `anchor(layer, expert, weight)` → pinned cache insert + stores the bf16 tensor in `self._anchors: dict[tuple[int, int], Tensor]`; `load(layer, expert, weight_fn: Callable[[], Tensor]) -> Tensor` returns bf16 tensor on `device`: anchors returned with **zero quantization error** (bf16 direct), cold experts via tier int4 dequant with `pack_int4` on store; prefetch: two-slot LIFO `prefetch(layer, expert, weight_fn)` executes eagerly on CPU (docstring notes CUDA stream + `non_blocking=True` path on GPU device). `stats() -> dict` incl. cache stats + tier bytes.
   - Anchor expert bf16 size math for docs: `3 * hidden_size * moe_intermediate_size * 2 bytes ≈ 6.0 MiB` per expert at stock dims; 40 anchors ≈ 240 MiB.
 
 - [ ] **Step 1: Write failing `tests/test_host_bank.py`**
