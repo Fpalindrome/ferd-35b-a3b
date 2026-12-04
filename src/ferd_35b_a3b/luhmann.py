@@ -20,6 +20,10 @@ probability mass. Every routed selection then closes the loop two ways:
 :meth:`LuhmannObserverPack.observe_update` into the alliance memory
 ``rel_mem``, and :meth:`LuhmannRouter.reset_session` drops that session layer
 back to the calibrated ``rel_mem_base`` at a session boundary.
+Stage B2 (:class:`CompetenceSenate`) is training-only: it gathers each layer's
+elected representative into a cross-layer senate whose band-specialization loss
+is the only gradient path coupling layers, so inference pays zero cross-layer
+cost.
 """
 
 from __future__ import annotations
@@ -144,6 +148,11 @@ class LuhmannObserverPack(nn.Module):
 
         # Per-expert running win rate, fed by Stage A/B updates.
         self.register_buffer("ema_win", torch.zeros(E), persistent=True)
+
+        # Stage B2 feed: this layer's elected observer-space rep (``[r]``),
+        # captured by ``LuhmannRouter.forward_layer`` on training forwards and
+        # cleared on eval forwards so no stale autograd graph leaks.
+        self._last_rep: torch.Tensor | None = None
 
     def clarity(self, x: torch.Tensor) -> torch.Tensor:
         """Two-sided distinction score ``d [B, T, E]`` for float32 ``x [B, T, H]``.
@@ -411,6 +420,75 @@ class ElectResult(NamedTuple):
     entropy: torch.Tensor
 
 
+class CompetenceSenate(nn.Module):
+    """Stage B2: the training-only 40-member cross-layer Competence Senate.
+
+    Gathers the ``num_hidden_layers`` peer-elected layer representatives —
+    one ``observer_dim``-wide rep state per layer, from :meth:`elect` — into a
+    senate attention ``L0 = softmax(Q Kvᵀ / sqrt(r))`` with ``Q = S·W_q`` and
+    ``Kv = [S ‖ band_emb]·W_k`` (spec ``K = [S_40 ‖ E_40]·W_k``). The
+    specialization loss penalizes duplicate capability overlap only between
+    *different* depth bands (:meth:`FerdConfig.depth_band`: 0-9 syntactic,
+    10-27 semantic, 28-39 reasoning): attention-weighted
+    ``relu(cos − cfg.senate_margin)`` over cross-band pairs. ``L0`` weights the
+    penalty entrywise so the attention draw carries gradients into ``W_q`` /
+    ``W_k`` and, through the reps, into every pack's ``a_pos`` — that gradient
+    is what bakes cross-layer band specialization into the dual poles. The
+    cross-band mask is symmetric and the penalty is symmetric in ``i, j``, so
+    the mean over ordered pairs already weights each unordered pair by
+    ``L0[i, j] + L0[j, i]``. Within-band overlap is deliberately **not**
+    penalized: layers sharing a band should share capability.
+
+    ``forward`` returns ``None`` unless ``self.training``: at inference the
+    senate never runs, giving zero cross-layer cost and blocking.
+    """
+
+    band_emb_dim = 8
+
+    def __init__(self, cfg: FerdConfig) -> None:
+        super().__init__()
+        self.cfg = cfg
+        r = cfg.observer_dim
+        self.W_q = nn.Linear(r, r, bias=False)
+        self.W_k = nn.Linear(r + self.band_emb_dim, r, bias=False)
+        # E_40: fixed per-layer band identity, never trained; a buffer so it
+        # checkpoints and moves with the module.
+        self.register_buffer(
+            "band_emb",
+            torch.randn(cfg.num_hidden_layers, self.band_emb_dim) * 0.1,
+            persistent=True,
+        )
+        bands = [cfg.depth_band(i) for i in range(cfg.num_hidden_layers)]
+        cross = torch.tensor(
+            [
+                [i != j and bands[i] != bands[j]
+                 for j in range(cfg.num_hidden_layers)]
+                for i in range(cfg.num_hidden_layers)
+            ],
+            dtype=torch.bool,
+        )
+        self.register_buffer("cross_mask", cross, persistent=False)
+
+    def forward(self, reps: torch.Tensor) -> torch.Tensor | None:
+        """Band-specialization loss for the stacked reps ``reps [L, r]``.
+
+        ``L`` must equal ``cfg.num_hidden_layers`` and ``r`` ``cfg.observer_dim``
+        (the stack of per-layer ``_last_rep`` captures). ``None`` in eval mode;
+        otherwise the mean over cross-band pairs of
+        ``relu(cos − cfg.senate_margin)`` scaled by the senate attention ``L0``.
+        """
+        if not self.training:
+            return None
+        r = reps.shape[-1]
+        Q = reps @ self.W_q.weight.T
+        Kv = torch.cat([reps, self.band_emb], dim=-1) @ self.W_k.weight.T
+        L0 = torch.softmax(Q @ Kv.T / math.sqrt(r), dim=-1)
+        unit = F.normalize(reps, dim=-1)
+        cos = unit @ unit.T
+        pen = F.relu(cos - self.cfg.senate_margin) * L0
+        return pen[self.cross_mask].mean()
+
+
 class LuhmannRouter(nn.Module):
     """Per-layer observer packs plus the selective-resonance gate.
 
@@ -428,6 +506,12 @@ class LuhmannRouter(nn.Module):
     layer replays the native top-``top_k`` routing bit-exactly — no gate, no
     screen, no election, no memory updates. :meth:`reset_session` restores every
     pack's session memory and zeroes the silence counters.
+
+    During training, ``forward_layer`` additionally captures each layer's
+    elected rep into ``pack._last_rep`` so :meth:`senate_loss` can run the
+    Stage B2 :class:`CompetenceSenate` across the layers; eval forwards capture
+    nothing (the attribute is cleared) and ``senate_loss()`` returns ``None``,
+    so inference carries zero cross-layer cost.
     """
 
     def __init__(self, cfg: FerdConfig) -> None:
@@ -436,6 +520,7 @@ class LuhmannRouter(nn.Module):
         self.packs = nn.ModuleList(
             LuhmannObserverPack(cfg) for _ in range(cfg.num_hidden_layers)
         )
+        self.senate = CompetenceSenate(cfg)
         self._silence_skips = 0
         self._routed_tokens = 0
 
@@ -493,6 +578,7 @@ class LuhmannRouter(nn.Module):
             skipped = torch.zeros(
                 stock_probs.shape[:-1], dtype=torch.bool, device=stock_probs.device
             )
+            pack._last_rep = None       # stock mode elects nothing: no senate feed
             self._routed_tokens += int(skipped.numel())
             return LayerRoute(top.indices, weights, skipped, _norm_entropy(weights))
 
@@ -510,6 +596,7 @@ class LuhmannRouter(nn.Module):
             empty_idx = torch.zeros(prefix + (0,), dtype=torch.long, device=d.device)
             empty_w = torch.zeros(prefix + (0,), dtype=torch.float32, device=d.device)
             irritation = torch.zeros(prefix, dtype=torch.float32, device=d.device)
+            pack._last_rep = None       # no election ran: no senate feed
             return LayerRoute(empty_idx, empty_w, skipped, irritation)
 
         # Stage A screen and Stage B1 election; stage_a_scores is computed
@@ -525,6 +612,17 @@ class LuhmannRouter(nn.Module):
         lam_r = self.lambda_repulsion(layer, irritation_in)
         res = pack.elect(cand_scores, cand, lam_r, target_mass)
 
+        # Stage B2 feed: pool this layer's elected rep over the token grid.
+        # elect runs on every candidate row regardless of the resonance gate
+        # zeroing silent rows' weights, so rep_state exists even for a
+        # partially silent grid — captured as-is. Training forwards only: an
+        # eval forward clears the attribute so senate_loss() never sees a
+        # stale autograd graph.
+        if self.training:
+            pack._last_rep = res.rep_state.mean(dim=(0, 1))
+        else:
+            pack._last_rep = None
+
         # A partially silent grid keeps dense [B, T, top_k] tensors; zeroing the
         # silent rows' weights leaves those tokens with no routed expert mass, so
         # downstream dispatch must mask on skipped or on the weights.
@@ -538,6 +636,29 @@ class LuhmannRouter(nn.Module):
         pack.observe_update(votes)
         pack.update_ema_win(sel)
         return LayerRoute(res.expert_idx, weights, skipped, res.entropy)
+
+    def senate_loss(self) -> torch.Tensor | None:
+        """Stage B2 cross-layer specialization loss for the last forward pass.
+
+        ``cfg.senate_loss_coef * self.senate(stack of per-layer ``_last_rep``)``:
+        stacking the ``[observer_dim]`` reps into ``[num_hidden_layers, r]``
+        keeps the autograd graph alive down to every pack's ``a_pos`` — the
+        reps are gathered poles — which is how the band-specialization penalty
+        bakes cross-layer differentiation into the dual poles. Returns ``None``
+        when the router is not training or when any layer's most recent forward
+        produced no rep (eval forward, stock mode, or a fully silent grid): the
+        senate needs all ``num_hidden_layers`` members, so the loss is
+        all-or-nothing by construction.
+        """
+        if not self.training:
+            return None
+        reps = [pack._last_rep for pack in self.packs]
+        if any(rep is None for rep in reps):
+            return None
+        loss = self.senate(torch.stack(reps))
+        if loss is None:
+            return None
+        return self.cfg.senate_loss_coef * loss
 
     def reset_session(self) -> None:
         """Drop every pack's session memory and zero the router counters.
