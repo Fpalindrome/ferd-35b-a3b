@@ -145,11 +145,14 @@ def build_argparser() -> argparse.ArgumentParser:
                     "checkpoints/observers.safetensors when checkpoints/ exists)")
     ap.add_argument("--ple-host-table", default=None, metavar="auto|PATH",
                     help="opt in to host-resident n-gram/PLE offload: 'auto' "
-                         "allocates the table from the config, PATH loads a "
-                         "safetensors file holding a 'weight' tensor. The "
+                         "allocates the table from the config and seeds it "
+                         "from the checkpoint's PLE rows at wire time, PATH "
+                         "loads a safetensors file holding a 'weight' tensor "
+                         "(its rows override the checkpoint's). The "
                          "allocation must fit the effective host-pin budget "
-                         "(16 GiB default, 24 GiB hard cap). Default: table "
-                         "stays device-resident.")
+                         "(16 GiB default, 24 GiB hard cap). The device copy "
+                         "stays resident; the tier adds host DRAM. Default: "
+                         "table stays device-resident.")
     ap.add_argument("--prompt", default=None, help="one-shot prompt (else REPL)")
     ap.add_argument("--dry-run", action="store_true",
                     help="CPU deterministic stream; no CUDA, no transformers")
@@ -472,8 +475,13 @@ def _build_ple(cfg: FerdConfig, pin_budget_bytes: int,
         # Page-locking can be refused by the OS or driver (locked-memory limit)
         # even with a visible device. The tier is then pageable host DRAM: same
         # residency, minus copy overlap — reported, not hidden.
-        table = PleHostTable(cfg.ngram_vocab_size_base, cfg.ple_embed_dim, dtype,
-                             pin_memory=False, budget_gb=pin_budget_bytes / _GIB)
+        try:
+            table = PleHostTable(cfg.ngram_vocab_size_base, cfg.ple_embed_dim,
+                                 dtype, pin_memory=False,
+                                 budget_gb=pin_budget_bytes / _GIB)
+        except RuntimeError as err:
+            raise ChatSetupError(
+                f"PLE table allocation failed: {err}") from err
         pin = False
     if source != "auto":
         _load_ple_rows(table, source)
@@ -487,7 +495,7 @@ def _load_ple_rows(table: PleHostTable, path: str) -> None:
 
     try:
         payload = load_file(path)
-    except (OSError, ValueError) as err:
+    except Exception as err:  # safetensors raises its own SafetensorError
         raise ChatSetupError(f"cannot load PLE table from {path}: {err}") from err
     if "weight" not in payload:
         raise ChatSetupError(
@@ -528,7 +536,12 @@ def _wire_ple_host_table(model, table: PleHostTable, *, seed: bool) -> int:
         weight = getattr(module, "weight", None)
         if weight is None or weight.ndim != 2 or tuple(weight.shape) != (table.rows, table.dim):
             continue
-        if seed and rewired == 0:
+        if seed:
+            if rewired > 0:
+                raise ChatSetupError(
+                    f"model exposes several [{table.rows}, {table.dim}] "
+                    "modules; refusing to seed one host table from two "
+                    "different checkpoints' rows")
             table.embeddings.copy_(weight.detach().to(table.embeddings.dtype))
         device = weight.device
 

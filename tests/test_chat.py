@@ -378,6 +378,28 @@ def test_ple_file_rows_override_the_checkpoint_rows():
     assert not torch.equal(out, checkpoint_rows[ids])        # checkpoint rows not read
 
 
+def test_auto_seed_refuses_ambiguous_matching_modules():
+    """Two distinct learned tables of the same shape cannot both be seeded into
+    one host table; serving the first module's rows for the second is the same
+    wrong-rows corruption an unseeded auto table was."""
+    from ferd_35b_a3b.ple_offload import PleHostTable
+
+    class TwoPleNet(torch.nn.Module):
+        def __init__(self, rows: int, dim: int):
+            super().__init__()
+            self.ple_a = _PleModule(rows, dim)
+            self.ple_b = _PleModule(rows, dim)
+            self.ple_b.weight = self.ple_b.weight + 100.0
+
+    rows, dim = 12, 4
+    table = PleHostTable(rows, dim, torch.float32, pin_memory=False, budget_gb=1.0)
+    net = TwoPleNet(rows, dim)
+    with pytest.raises(chat.ChatSetupError, match="several"):
+        chat._wire_ple_host_table(net, table, seed=True)
+    # the PATH mode is unambiguous by construction: one file, both modules share it
+    assert chat._wire_ple_host_table(net, table, seed=False) == 2
+
+
 def test_auto_ple_table_is_seeded_from_the_checkpoint_weights():
     """``--ple-host-table auto`` moves the model's own rows into host DRAM. A
     zero-filled table wired over a learned embedding is semantic corruption that
