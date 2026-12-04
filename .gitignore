@@ -2,6 +2,7 @@ __pycache__/
 .pytest_cache/
 results/
 pairs_v2/
+checkpoints/
 .superpowers/
 .sdd-bin/
 *.egg-info/
