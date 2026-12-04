@@ -38,8 +38,9 @@ def ngram_ids(
     with ``P = 1_000_003``, which after warmup position ``t >= ngram_size - 1``
     also drops the term pushed out of the window, ``id_{t-ngram_size} * P **
     ngram_size``, so ``h_t`` is a function of the trailing window alone.
-    Positions ``t < ngram_size - 1`` have nothing to drop yet: the shorter
-    window is hashed the same way, at its own length.
+    Positions ``t < ngram_size - 1`` have nothing to drop yet; the window is
+    left-padded with ids of ``0``, which contribute nothing to the polynomial,
+    so the shorter window comes out hashed exactly as the recurrence states.
 
     Determinism and the ``0 <= ids < vocab`` range both hold for any int64 input:
     the ids are reduced modulo ``vocab`` first and the residue is taken at every
@@ -59,22 +60,17 @@ def ngram_ids(
     window = int(ngram_size)
     rows, cols = token_ids.shape
     reduced = token_ids.to(torch.int64).remainder(vocab)
-    # Full-window positions are ``window`` shifted id vectors weighted by
-    # ``P ** (window - 1 - k)``, so no loop runs per token.
+    # ``window`` shifted id vectors weighted by ``P ** k``, summed mod ``vocab``:
+    # no loop runs per token, and left-padding with zero ids is exact at the
+    # warmup columns too, since ``0 * P ** k`` contributes nothing.
     padded = torch.cat((reduced.new_zeros(rows, window - 1), reduced), dim=1)
-    out = torch.zeros(rows, cols, dtype=torch.int64)
+    out = torch.zeros(rows, cols, dtype=torch.int64, device=token_ids.device)
     for k in range(window):
         # ``h_t = sum_k id_{t-k} * P ** k``: the newest id sits at power 0, the
         # id leaving the window at power ``window``, which is what drops out.
         coeff = pow(_NGRAM_PRIME, k, vocab)
         shifted = padded[:, window - 1 - k : window - 1 - k + cols]
         out = (out + shifted.mul(coeff)).remainder(vocab)
-    # Warmup columns: no leaving term, so the shorter window keeps its own
-    # degree instead of the zero-padded one the shift form above assumes.
-    warm = torch.zeros(rows, dtype=torch.int64)
-    for t in range(min(window - 1, cols)):
-        warm = (warm.mul(_NGRAM_PRIME) + reduced[:, t]).remainder(vocab)
-        out[:, t] = warm
     return out
 
 
