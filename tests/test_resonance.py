@@ -61,6 +61,7 @@ def test_lossless_baseline_routes_top_k_with_unit_mass(tiny_cfg):
         assert route.expert_idx.shape == (2, 3, tiny_cfg.top_k)
         assert route.expert_idx.dtype == torch.long
         assert torch.allclose(route.weights.sum(-1), torch.ones(2, 3), atol=1e-6)
-        assert route.irritation.shape == (2, 3) and float(route.irritation.abs().sum()) == 0.0
+        assert route.irritation.shape == (2, 3)
+        assert (route.irritation >= -1e-6).all() and (route.irritation <= 1.0 + 1e-6).all()
     s = router.stats()
     assert s["silence_skips"] == 0 and s["routed_tokens"] == 12 and s["silence_skip_rate"] == 0.0

@@ -12,12 +12,16 @@ selective-resonance gate (``resonance_skip``) turns a token whose clarity never
 resonates into operational silence — no routed expert dispatch for it.
 :class:`LuhmannRouter` owns one pack per MoE layer and applies that gate. Stage A
 competence screening (``stage_a_scores`` / ``screen``) narrows those experts to a
-local candidate shortlist; Stage B1 election, observation update and session
-reset arrive with their own tasks.
+local candidate shortlist, and Stage B1 election (``elect``) seats the committee:
+peer endorsement picks a representative, stance repulsion breaks duplicate
+perspectives, and the selected weights carry the stock router's top-``top_k``
+probability mass. Observation update and session reset arrive with their own
+tasks.
 """
 
 from __future__ import annotations
 
+import math
 from typing import NamedTuple
 
 import torch
@@ -76,6 +80,23 @@ def decayed_cumsum(
         out.narrow(dim, start, width).copy_(block)
         carry = block.narrow(dim, width - 1, 1)
     return out
+
+
+def _norm_entropy(weights: torch.Tensor) -> torch.Tensor:
+    """Normalized Shannon entropy ``-Σ p log p / log k`` of ``p = weights / Σweights``.
+
+    Returns ``[B, T]`` in ``[0, 1]``: 1 for a flat committee, 0 for a single
+    winner. A width-1 selection has no uncertainty left to measure, so it
+    returns zeros; the renormalization inside makes the result independent of
+    the mass ``weights`` were scaled to.
+    """
+    k = weights.shape[-1]
+    if k < 2:
+        return torch.zeros(weights.shape[:-1], dtype=weights.dtype, device=weights.device)
+    tiny = torch.finfo(weights.dtype).tiny
+    p = weights / weights.sum(dim=-1, keepdim=True).clamp_min(tiny)
+    p = p.clamp_min(tiny)
+    return -(p * p.log()).sum(dim=-1) / math.log(k)
 
 
 class LuhmannObserverPack(nn.Module):
@@ -209,6 +230,81 @@ class LuhmannObserverPack(nn.Module):
         k = min(self.cfg.local_candidates, s.shape[-1])
         return torch.topk(s, k, dim=-1).indices
 
+    def elect(
+        self,
+        scores: torch.Tensor,
+        cand: torch.Tensor,
+        lam_r: float,
+        target_mass: float | torch.Tensor = 1.0,
+    ) -> ElectResult:
+        """Stage B1 election over the shortlist ``cand [B, T, K]``.
+
+        ``scores [B, T, K]`` are the Stage A scores of each candidate slot.
+        The election seats ``min(cfg.top_k, K)`` winners:
+
+        * **Peer election.** ``Pc = a_pos[cand] @ W_q.weight.T`` puts each
+          candidate's marked pole in observer space; the normalized Gram
+          ``L0_local = Pc Pcᵀ / sqrt(observer_dim)`` is averaged over
+          candidate slots into an endorsement score, and the best-endorsed
+          candidate is the row's representative (``rep_idx``, ``rep_state``).
+        * **Stance repulsion.** ``torch.softmax(scores)``, ``probs``, are the
+          committee probabilities. Greedy picks rank
+          ``adj = probs * (1 - lam_r * maxcos)``, where ``maxcos`` is the
+          largest cosine between the candidate's normalized ``a_pos`` stance
+          and the stances already picked. The first pick is unpenalized and a
+          picked slot is never picked again, so a duplicate stance loses its
+          seat to the next distinct perspective.
+        * **Weights.** The selected committee probs renormalize to
+          ``target_mass`` — a float, or a ``[B, T]`` per-token tensor holding
+          the stock router's top-``top_k`` mass — so routed energy stays at
+          the stock level.
+        * **Entropy.** ``entropy [B, T]`` is the normalized Shannon entropy
+          of the renormalized selected weights (``/ log k``): this layer's
+          irritation ``I_L`` for the next layer's repulsion.
+        """
+        # Committee probs live on the candidate grid; scores may carry fewer
+        # leading dims, so broadcast them onto cand's shape.
+        probs = torch.softmax(scores, dim=-1).expand(cand.shape)
+
+        # Peer election inside the shortlist.
+        Pc = self.a_pos[cand] @ self.W_q.weight.T            # [B, T, K, r]
+        L0_local = Pc @ Pc.transpose(-1, -2) / math.sqrt(self.cfg.observer_dim)
+        rep_slot = L0_local.mean(dim=-2).argmax(-1)          # [B, T]
+        rep_idx = cand.gather(-1, rep_slot.unsqueeze(-1)).reshape(-1)  # [B*T]
+        r = Pc.shape[-1]
+        rep_state = Pc.gather(
+            -2, rep_slot.unsqueeze(-1).unsqueeze(-1).expand(-1, -1, 1, r)
+        ).squeeze(-2)
+
+        # Greedy top-k with multiplicative stance repulsion. Stances live in
+        # hidden space; only their cosines matter, so the dimension is free.
+        stance_c = F.normalize(self.a_pos, dim=-1)[cand]     # [B, T, K, H]
+        h = stance_c.shape[-1]
+        k = min(self.cfg.top_k, cand.shape[-1])
+        picked = torch.zeros(cand.shape, dtype=torch.bool, device=cand.device)
+        maxcos = torch.zeros_like(probs)
+        sel: list[torch.Tensor] = []
+        for i in range(k):
+            adj = probs if i == 0 else probs * (1.0 - lam_r * maxcos)
+            if i:
+                adj = adj.masked_fill(picked, float("-inf"))   # never re-pick
+            slot = adj.argmax(-1)
+            sel.append(slot)
+            picked = picked | F.one_hot(slot, cand.shape[-1]).bool()
+            if i + 1 < k:                                   # stance overlap for later rounds
+                st = stance_c.gather(
+                    -2, slot.unsqueeze(-1).unsqueeze(-1).expand(-1, -1, 1, h)
+                )
+                maxcos = torch.maximum(maxcos, (stance_c @ st.transpose(-1, -2)).squeeze(-1))
+        sel_slots = torch.stack(sel, dim=-1)
+
+        expert_idx = cand.gather(-1, sel_slots)
+        probs_sel = probs.gather(-1, sel_slots)
+        # A per-token target mass lives on the [B, T] grid; lift it onto k.
+        mass = target_mass.unsqueeze(-1) if torch.is_tensor(target_mass) else target_mass
+        weights = probs_sel / probs_sel.sum(dim=-1, keepdim=True) * mass
+        return ElectResult(expert_idx, weights, rep_idx, rep_state, _norm_entropy(weights))
+
     def update_ema_win(self, expert_idx: torch.Tensor) -> None:
         """Fold one batch of selections ``expert_idx [B, T, k]`` into ``ema_win``.
 
@@ -237,14 +333,33 @@ class LayerRoute(NamedTuple):
     ``expert_idx`` still holds ordinary dispatchable ids — never ``-1``
     sentinels. Consumers must therefore mask on ``skipped`` (or on the zero
     weights); the ids of a silent row must never be credited or dispatched.
-    ``irritation [B, T]`` is the committee entropy handed to the next layer
-    (zeros until Stage B1 computes it).
+    ``irritation [B, T]`` is ``I_L``: the normalized entropy of each row's
+    renormalized ``weights``, the committee uncertainty handed to the next
+    layer's repulsion.
     """
 
     expert_idx: torch.Tensor
     weights: torch.Tensor
     skipped: torch.Tensor
     irritation: torch.Tensor
+
+
+class ElectResult(NamedTuple):
+    """Stage B1 election outcome for a ``[B, T]`` token grid.
+
+    ``expert_idx [B, T, k]`` (long) and ``weights [B, T, k]`` (float32,
+    renormalized to ``target_mass``) are the elected committee; ``rep_idx
+    [B*T]`` (long) is each token grid cell's best-endorsed candidate id and
+    ``rep_state [B, T, observer_dim]`` its observer-space pole; ``entropy
+    [B, T]`` is the normalized committee entropy ``I_L`` handed forward as
+    irritation.
+    """
+
+    expert_idx: torch.Tensor
+    weights: torch.Tensor
+    rep_idx: torch.Tensor
+    rep_state: torch.Tensor
+    entropy: torch.Tensor
 
 
 class LuhmannRouter(nn.Module):
@@ -254,10 +369,12 @@ class LuhmannRouter(nn.Module):
         cfg: shared :class:`FerdConfig`; ``num_hidden_layers`` and ``top_k`` are
             read.
 
-    The Stage A screen and Stage B1 election that fill ``forward_layer`` land in
-    Task 6; until then non-silent tokens take the provisional top-``top_k`` of
-    softmax clarity, kept inside :meth:`_provisional_select` so that one method
-    is the whole replacement surface.
+    ``forward_layer`` runs the full non-stock pipeline: clarity → resonance
+    gate → Stage A screen → Stage B1 election, with :meth:`lambda_repulsion`
+    setting the election's repulsion strength from the previous layer's
+    irritation. With ``cfg.stock_router`` the observer stack is bypassed
+    entirely and the layer replays the native top-``top_k`` routing
+    bit-exactly — no gate, no screen, no election, no memory updates.
     """
 
     def __init__(self, cfg: FerdConfig) -> None:
@@ -268,6 +385,22 @@ class LuhmannRouter(nn.Module):
         )
         self._silence_skips = 0
         self._routed_tokens = 0
+
+    def lambda_repulsion(
+        self,
+        layer: int,
+        irritation_in: torch.Tensor | float | None,
+    ) -> float:
+        """Stance-repulsion strength for ``layer``'s election.
+
+        Plain ``cfg.lambda_repulse`` at layer 0 (no predecessor to be irritated
+        by), with ``irritation_in`` absent, or with coupling off; otherwise the
+        spec's coupling ``λ_r(L+1) = λ_r * (1 + β_irr * I_L)`` read from the
+        previous layer's committee entropy.
+        """
+        if layer == 0 or irritation_in is None or not self.cfg.irritation_coupling:
+            return self.cfg.lambda_repulse
+        return self.cfg.lambda_repulse * (1.0 + self.cfg.beta_irr * float(irritation_in))
 
     def forward_layer(
         self,
@@ -280,11 +413,31 @@ class LuhmannRouter(nn.Module):
     ) -> LayerRoute:
         """Route float32 ``x [B, T, H]`` through ``layer``'s observer pack.
 
-        ``history_mask``, ``stock_probs`` and ``irritation_in`` are accepted now
-        and consumed once Stage A/B1 exist (Task 6); the gate short-circuit here
-        only needs the clarity of ``x``.
+        ``stock_probs`` are the native router's **softmax probabilities**, not
+        logits (``[B, T, num_experts]``). When present, the election
+        renormalizes the selected weights to that tensor's top-``top_k`` mass
+        per token instead of 1, keeping routed expert energy at the stock
+        level; when absent the weights sum to 1. ``history_mask`` feeds the
+        Stage A fatigue scan, ``irritation_in`` the previous layer's entropy
+        into :meth:`lambda_repulsion`.
+
+        With ``cfg.stock_router`` set, clarity, the gate, the screen and the
+        election are bypassed entirely: the layer replays
+        ``stock_probs.topk(top_k)`` renormalized to sum 1, nothing is silent,
+        and no observer memory moves.
         """
         pack = self.packs[layer]
+        k = self.cfg.top_k
+
+        if self.cfg.stock_router:
+            top = torch.topk(stock_probs, k, dim=-1)
+            weights = top.values / top.values.sum(dim=-1, keepdim=True)
+            skipped = torch.zeros(
+                stock_probs.shape[:-1], dtype=torch.bool, device=stock_probs.device
+            )
+            self._routed_tokens += int(skipped.numel())
+            return LayerRoute(top.indices, weights, skipped, _norm_entropy(weights))
+
         d = pack.clarity(x)
         skipped = pack.resonance_skip(d)
         skips = int(skipped.sum())                       # the only device->host sync
@@ -292,31 +445,36 @@ class LuhmannRouter(nn.Module):
         self._silence_skips += skips
         self._routed_tokens += routed_n
 
-        prefix = d.shape[:-1]
-        irritation = torch.zeros(prefix, dtype=torch.float32, device=d.device)
         if routed_n == 0:
-            # Whole grid in silence: no expert selection is computed at all.
+            # Whole grid in silence: no expert selection is computed at all,
+            # and with no selection event no observer memory is touched.
+            prefix = d.shape[:-1]
             empty_idx = torch.zeros(prefix + (0,), dtype=torch.long, device=d.device)
             empty_w = torch.zeros(prefix + (0,), dtype=torch.float32, device=d.device)
+            irritation = torch.zeros(prefix, dtype=torch.float32, device=d.device)
             return LayerRoute(empty_idx, empty_w, skipped, irritation)
 
-        expert_idx, weights = self._provisional_select(d)
+        # Stage A screen and Stage B1 election; stage_a_scores is computed
+        # once and re-gathered at the candidate slots rather than recomputed.
+        s = pack.stage_a_scores(d, history_mask=history_mask)
+        n_cand = min(self.cfg.local_candidates, s.shape[-1])
+        cand = torch.topk(s, n_cand, dim=-1).indices
+        cand_scores = s.gather(-1, cand)
+        if stock_probs is not None:
+            target_mass = torch.topk(stock_probs, k, dim=-1).values.sum(dim=-1)
+        else:
+            target_mass = 1.0
+        lam_r = self.lambda_repulsion(layer, irritation_in)
+        res = pack.elect(cand_scores, cand, lam_r, target_mass)
+
         # A partially silent grid keeps dense [B, T, top_k] tensors; zeroing the
         # silent rows' weights leaves those tokens with no routed expert mass, so
         # downstream dispatch must mask on skipped or on the weights.
-        weights = weights * (~skipped).unsqueeze(-1)
-        return LayerRoute(expert_idx, weights, skipped, irritation)
-
-    def _provisional_select(self, d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Provisional routing: top-``top_k`` of softmax clarity, renormalized.
-
-        Task 6 swaps this for the Stage A screen and Stage B1 election (peer
-        election, stance repulsion, stock-router parity, target probability
-        mass). Nothing outside :meth:`forward_layer` calls it.
-        """
-        probs = torch.softmax(d, dim=-1)
-        weights, expert_idx = torch.topk(probs, self.cfg.top_k, dim=-1)
-        return expert_idx, weights / weights.sum(dim=-1, keepdim=True)
+        weights = res.weights * (~skipped).unsqueeze(-1)
+        # Only rows that actually dispatch a routed expert are selection
+        # events: silent rows never feed the win-rate memory.
+        pack.update_ema_win(res.expert_idx[~skipped])
+        return LayerRoute(res.expert_idx, weights, skipped, res.entropy)
 
     def stats(self) -> dict[str, float]:
         """Router counters: ``silence_skips``, ``routed_tokens``, ``silence_skip_rate``."""
