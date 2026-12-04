@@ -127,12 +127,18 @@ def _run_real(args: argparse.Namespace) -> int:
     from transformers import AutoModelForCausalLM, AutoTokenizer  # GPU path only
 
     cfg = FerdConfig.from_pretrained(args.model)
-    tokenizer = AutoTokenizer.from_pretrained(args.model)
-    text = Path(args.corpus_file).read_text(encoding="utf-8")
-    ids = tokenizer(text, add_special_tokens=False, return_tensors="pt")["input_ids"]
-
-    model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=torch.bfloat16)
-    model.to("cuda").eval()
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(args.model)
+        text = Path(args.corpus_file).read_text(encoding="utf-8")
+        ids = tokenizer(text, add_special_tokens=False, return_tensors="pt")["input_ids"]
+        model = AutoModelForCausalLM.from_pretrained(args.model,
+                                                    torch_dtype=torch.bfloat16)
+        model.to("cuda").eval()
+    except (OSError, ValueError) as err:   # tokenizer / checkpoint / device load
+        raise SystemExit(_refuse(          # failure, not a transformers traceback
+            f"ferd-calibrate: cannot load {args.model}: {err} — pass --model a "
+            "checkpoint that is cached or reachable."
+        )) from err
     backbone = getattr(model, "model", model)
     layers = getattr(backbone, "layers", None)
     if layers is None or len(layers) != cfg.num_hidden_layers:

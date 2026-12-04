@@ -1,4 +1,4 @@
-import torch, pytest
+import torch
 from ferd_35b_a3b.luhmann import LuhmannObserverPack
 
 def test_param_shapes_and_fixed_identity(tiny_cfg):

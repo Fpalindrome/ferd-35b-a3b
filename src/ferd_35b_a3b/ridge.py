@@ -32,8 +32,8 @@ __all__ = ["ridge_solve", "collect_pairs", "calibrate", "save_observers", "load_
 
 #: Per-pack tensors a saved observer file must carry, in the order the pack
 #: holds them: the fitted poles, the signature and the two projections that
-#: put it in observer space, the fixed identity embedding, and the pristine
-#: alliance layer a session reset restores.
+#: put it in observer space, the fixed identity embedding, and the base alliance
+#: prior a session reset restores (calibration never writes that buffer).
 _PACK_TENSORS = ("a_pos", "a_neg", "struct_e", "W_q.weight", "W_id.weight", "m",
                  "rel_mem_base")
 
@@ -160,6 +160,59 @@ def collect_pairs(
     return pairs
 
 
+#: The senate polish pass is a short refinement of the closed-form fit, not a
+#: training run; requests outside ``0.._MAX_SENATE_REFINE_STEPS`` are clamped.
+_MAX_SENATE_REFINE_STEPS = 3
+
+#: Tokens per layer per refinement step: the senate needs every layer's rep, not
+#: a full calibration batch, so the polish costs a fraction of the fit.
+_REFINE_TOKENS = 64
+
+
+def _senate_refine(
+    router: LuhmannRouter,
+    pairs: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    steps: int,
+) -> dict:
+    """Polish the freshly fitted poles against the Stage B2 senate loss.
+
+    :meth:`LuhmannRouter.senate_loss` reads the reps captured by each layer's
+    *most recent* forward, and calibration never runs ``forward_layer`` — so a
+    bare loop would find no rep at step 1 (silent no-op), and a loop that re-used
+    one graph would backprop through a freed graph at step 2. Each step
+    therefore re-runs a grad-enabled ``forward_layer`` over ``_REFINE_TOKENS`` of
+    that layer's own cached calibration stream, then takes one SGD step. When the
+    senate declines (single-band config, stock router) the loss is ``None`` and
+    the pass is a reported no-op. The forward advances the session memories
+    (``rel_mem``, ``ema_win``) on the calibration stream; ``rel_mem_base`` — the
+    base alliance prior — is never written. The router's prior train/eval mode is
+    restored.
+    """
+    record = {"steps_run": 0, "loss_start": None, "loss_end": None}
+    streams = {L: pairs[L][0].to(torch.float32) for L in sorted(pairs)}
+    prior_training = router.training
+    router.train()
+    try:
+        opt = torch.optim.SGD(router.parameters(), lr=1e-3)
+        for _ in range(steps):
+            for L, X in streams.items():
+                router.forward_layer(L, X[:_REFINE_TOKENS].unsqueeze(0))
+            loss = router.senate_loss()
+            if loss is None:
+                break                               # senate declined: no-op
+            value = loss.detach().item()
+            if record["loss_start"] is None:
+                record["loss_start"] = value
+            record["loss_end"] = value
+            record["steps_run"] += 1
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+    finally:
+        router.train(prior_training)
+    return record
+
+
 def calibrate(
     router: LuhmannRouter,
     pairs: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
@@ -173,25 +226,29 @@ def calibrate(
     Per layer ``A = ridge_solve(X, Y_pos, lam)`` then ``pack.a_pos.data = Aᵀ``
     (likewise ``a_neg`` against ``Y_neg``); the poles are the solution of a
     least-squares problem, so this replaces the init outright rather than
-    nudging it. Optionally runs up to ``senate_refine_steps`` (``0..3``) SGD
-    steps on ``router.senate_loss()`` to fold cross-layer band specialization
-    into the fresh poles — training-mode only, and a no-op when the senate
-    declines (eval router, or a single-band config). The router's prior mode
-    is restored. Residuals are relative: ``‖X A − Y‖ / ‖Y‖``.
+    nudging it. Optionally polishes the result with up to ``senate_refine_steps``
+    SGD steps on ``router.senate_loss()`` to fold cross-layer band specialization
+    into the fresh poles — the count is clamped into ``0..3`` rather than
+    rejected, and the pass is a no-op when the senate declines (single-band
+    config); :func:`_senate_refine` refreshes each layer's rep before every step,
+    which is what makes a second step possible at all. The router's prior mode is
+    restored. Residuals are relative: ``‖X A − Y‖ / ‖Y‖``.
 
     Returns (and stashes on ``router._calibration_report``, which
     :func:`save_observers` later persists) the report
     ``{"layers": {L: {"n_tokens", "lam", "residual_pos", "residual_neg"}},
-    "total_tokens", "wall_seconds", "competence_alpha"}``.
+    "total_tokens", "wall_seconds", "competence_alpha",
+    "senate_refine": {"steps_requested", "steps_run", "loss_start", "loss_end"}}``.
     """
-    assert 0 <= senate_refine_steps <= 3, (
-        f"senate_refine_steps must be in 0..3, got {senate_refine_steps}"
-    )
+    requested = int(senate_refine_steps)
+    steps = max(0, min(requested, _MAX_SENATE_REFINE_STEPS))
     t0 = time.perf_counter()
     report: dict = {
         "layers": {},
         "total_tokens": 0,
         "wall_seconds": 0.0,
+        "senate_refine": {"steps_requested": requested, "steps_run": 0,
+                          "loss_start": None, "loss_end": None},
         "competence_alpha": (
             competence_alpha if competence_alpha is not None
             else getattr(router, "_competence_alpha", None)
@@ -215,18 +272,8 @@ def calibrate(
         }
         report["total_tokens"] += int(X.shape[0])
 
-    if senate_refine_steps > 0:
-        prior_training = router.training
-        router.train()
-        opt = torch.optim.SGD(router.parameters(), lr=1e-3)
-        for _ in range(senate_refine_steps):
-            loss = router.senate_loss()
-            if loss is None:
-                break                               # senate declined: no-op
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            opt.step()
-        router.train(prior_training)
+    if steps:
+        report["senate_refine"].update(_senate_refine(router, pairs, steps))
 
     report["wall_seconds"] = time.perf_counter() - t0
     router._calibration_report = report
@@ -239,10 +286,11 @@ def save_observers(router: LuhmannRouter, out_dir: str) -> None:
     ``observers.safetensors`` holds each layer under a ``L{layer}.`` prefix:
     ``a_pos``, ``a_neg``, ``struct_e``, ``W_q.weight``, ``W_id.weight``, ``m``
     and ``rel_mem_base`` — ``W_id`` is trainable since the clarity fix (it
-    embeds ``struct_e`` into observer space) and ``rel_mem_base`` is the
-    pristine alliance layer that ``reset_session`` restores, so both must
-    survive the round trip; live session memory ``rel_mem`` deliberately does
-    not. ``struct_e.pt`` stacks the per-layer signatures into one
+    embeds ``struct_e`` into observer space) and ``rel_mem_base`` is the base
+    alliance prior the pack was built with: calibration fits the poles and never
+    writes that buffer, and it is what ``reset_session`` restores, so it has to
+    survive the round trip for a replay to start from the same prior. Live
+    session memory ``rel_mem`` deliberately does not. ``struct_e.pt`` stacks the per-layer signatures into one
     ``[num_hidden_layers, num_experts, rank_identity]`` tensor for consumers
     that want all experts' identity structure in a single load. If the router
     was calibrated, its stashed report is also written to

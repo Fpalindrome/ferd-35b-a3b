@@ -9,14 +9,16 @@ The real path requires a visible CUDA device and the ``[hf]`` extra. It wires
 :class:`FerdConfig` (``--stock`` / ``--resonance-threshold`` applied), a
 :class:`LuhmannRouter` attached as observer hooks on every decoder layer's
 MoE gate — clarity/silence counters and alliance memory advance on every
-streamed forward — an :class:`ExpertBank` hot tier sized by ``--vram-budget``,
-and the host-resident :class:`PleHostTable`. A table estimated past the
-effective host-pin budget (stock shape is ~38.2 GiB bf16, over both the 16 GiB
-default and the 24 GiB Windows cap) is built **pageable** with
-``pin_memory=False``: page-locking it would breach the pin cap, while a
-host-paged ``gather`` just gives up copy overlap — never raise ``budget_gb``
-past the cap to keep pinning on. ``--anchor-layer L`` promotes layer ``L``'s
-first streamed top-1 expert to a permanent bf16 anchor in the bank.
+streamed forward — an :class:`ExpertBank` hot tier sized by ``--vram-budget``.
+The n-gram/PLE table is **left on the device** unless ``--ple-host-table
+auto|PATH`` opts in: at stock shape it is 40.96 GB, and reserving that much host
+RAM per chat process bought nothing while nothing read it. When opted in the
+allocation is guarded by the bank's effective pin budget (16 GiB default, 24 GiB
+Windows hard cap) — a stock-shape opt-in is therefore refused with exit 2 rather
+than attempted — and every embedding module whose weight matches the table shape
+is rewired to read it through :meth:`PleHostTable.gather_to`.
+``--anchor-layer L`` promotes layer ``L``'s first streamed top-1 expert to a
+permanent bf16 anchor in the bank.
 
 The observer packs start random unless ``observers.safetensors`` is loaded:
 ``--observers PATH``, defaulting to ``checkpoints/observers.safetensors`` when
@@ -141,6 +143,13 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--observers", default=None, metavar="PATH",
                     help="calibrated observer packs to load (default "
                     "checkpoints/observers.safetensors when checkpoints/ exists)")
+    ap.add_argument("--ple-host-table", default=None, metavar="auto|PATH",
+                    help="opt in to host-resident n-gram/PLE offload: 'auto' "
+                         "allocates the table from the config, PATH loads a "
+                         "safetensors file holding a 'weight' tensor. The "
+                         "allocation must fit the effective host-pin budget "
+                         "(16 GiB default, 24 GiB hard cap). Default: table "
+                         "stays device-resident.")
     ap.add_argument("--prompt", default=None, help="one-shot prompt (else REPL)")
     ap.add_argument("--dry-run", action="store_true",
                     help="CPU deterministic stream; no CUDA, no transformers")
@@ -209,7 +218,7 @@ class RealChatSession:
 
     def __init__(self, args: argparse.Namespace, cfg: FerdConfig,
                  router: LuhmannRouter | None, bank: ExpertBank,
-                 ple: PleHostTable, ple_mode: str, calibration: str) -> None:
+                 ple: PleHostTable | None, ple_mode: str, calibration: str) -> None:
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -233,6 +242,8 @@ class RealChatSession:
                 f"{args.model}, found {0 if self.layers is None else len(self.layers)};"
                 " cannot hook MoE routing."
             )
+        if ple is not None:
+            _wire_ple_host_table(self.model, ple)   # opt-in offload must be read
         self._anchor_left = set(args.anchor_layer)
         self._x = None
         self._irr: dict[int, float | None] = {}
@@ -419,28 +430,91 @@ def _apply_observers(router: LuhmannRouter, args: argparse.Namespace) -> str:
     return f"calibrated: {path} ({layers} layers)"
 
 
-def _build_ple(cfg: FerdConfig, pin_budget_bytes: int) -> tuple[PleHostTable, str]:
-    """Host-resident n-gram table: page-locked when it fits the effective pin
-    budget, pageable host DRAM otherwise (never lift ``budget_gb`` into pin
-    territory past the hard cap)."""
+def _build_ple(cfg: FerdConfig, pin_budget_bytes: int,
+               source: str | None) -> tuple[PleHostTable | None, str]:
+    """Host-resident n-gram table, **only on explicit opt-in**.
+
+    ``source is None`` (no ``--ple-host-table``) builds nothing: the PLE
+    embedding stays exactly where the checkpoint put it, on the device. Stock
+    shape is ``10,000,000 × 2048`` — 40.96 GB — and reserving that much host RAM
+    per chat process served nothing, because nothing read the table. When opted
+    in, the allocation goes through :class:`PleHostTable`'s own guard sized by
+    the bank's effective pin budget (the same 16 GiB default / 24 GiB hard cap
+    that bounds the cold-expert tiers), so a stock-shape opt-in raises
+    ``ValueError`` **before** allocating instead of committing 41 GB of host
+    memory. Page-locking is used only when a CUDA device is visible and the table
+    fits the budget; without a device the same table is pageable (``"paged"``).
+    """
     import torch
 
     from ferd_35b_a3b.ple_offload import PleHostTable
 
+    if source is None:
+        return None, "off"
     dtype = getattr(torch, cfg.dtype)
     itemsize = torch.empty((), dtype=dtype).element_size()
     estimate = cfg.ngram_vocab_size_base * cfg.ple_embed_dim * itemsize
-    if estimate <= pin_budget_bytes:
-        return (PleHostTable(cfg.ngram_vocab_size_base, cfg.ple_embed_dim, dtype,
-                             pin_memory=True, budget_gb=pin_budget_bytes / _GIB),
-                "pinned")
-    # Over the pin budget: page-locked at ~37 GiB would breach the Windows
-    # safe-pin window, so the table stays pageable. ``budget_gb`` here is only
-    # the constructor's allocation-size guard for this host tensor — passing
-    # the table's own size does NOT lift what is pinned (pin_memory=False).
-    return (PleHostTable(cfg.ngram_vocab_size_base, cfg.ple_embed_dim, dtype,
-                         pin_memory=False, budget_gb=estimate / _GIB),
-            "paged")
+    pin = estimate <= pin_budget_bytes and torch.cuda.is_available()
+    table = PleHostTable(cfg.ngram_vocab_size_base, cfg.ple_embed_dim, dtype,
+                         pin_memory=pin, budget_gb=pin_budget_bytes / _GIB)
+    if source != "auto":
+        _load_ple_rows(table, source)
+    return table, ("pinned" if pin else "paged")
+
+
+def _load_ple_rows(table: PleHostTable, path: str) -> None:
+    """Fill the table from a safetensors file (key ``weight``, shape
+    ``[rows, dim]``); a mismatch is a refusal, never a silently clipped copy."""
+    from safetensors.torch import load_file
+
+    try:
+        payload = load_file(path)
+    except (OSError, ValueError) as err:
+        raise ChatSetupError(f"cannot load PLE table from {path}: {err}") from err
+    if "weight" not in payload:
+        raise ChatSetupError(
+            f"{path} holds no 'weight' tensor "
+            f"(found: {', '.join(sorted(payload)) or 'nothing'})")
+    rows = payload["weight"]
+    if tuple(rows.shape) != (table.rows, table.dim):
+        raise ChatSetupError(
+            f"{path} holds a PLE table of shape {list(rows.shape)}, expected "
+            f"[{table.rows}, {table.dim}] ({table.dtype})")
+    table.embeddings.copy_(rows.to(table.embeddings.dtype))
+
+
+def _wire_ple_host_table(model, table: PleHostTable) -> int:
+    """Route every PLE embedding in ``model`` through the host table.
+
+    Duck-typed on shape rather than class name: the HF module holding Qwen 4's
+    n-gram PLE is not a stable contract across transformers releases, so any
+    module whose 2-D ``weight`` is exactly ``[table.rows, table.dim]`` is that
+    table. Its ``forward`` becomes a :meth:`PleHostTable.gather_to` on the
+    module's own device, so the parameter is never read — a checkpoint loader
+    that keeps the rows off-device (or frees them) then actually saves the VRAM.
+    Returns the number of modules rewired; zero matches is a refusal, because an
+    opted-in offload that silently hooked nothing would report a tier that was
+    never used.
+    """
+    rewired = 0
+    for _name, module in model.named_modules():
+        weight = getattr(module, "weight", None)
+        if weight is None or weight.ndim != 2 or tuple(weight.shape) != (table.rows, table.dim):
+            continue
+        device = weight.device
+
+        def forward(ids, *_args, _table=table, _device=device, **kwargs):
+            return _table.gather_to(ids, _device, **kwargs)
+
+        module.forward = forward
+        rewired += 1
+    if rewired == 0:
+        raise ChatSetupError(
+            f"model exposes no PLE embedding to offload: no module carries a "
+            f"weight of shape [{table.rows}, {table.dim}]"
+            " — leave --ple-host-table off, or point it at the checkpoint that "
+            "has the n-gram table")
+    return rewired
 
 
 def _make_bank(cfg: FerdConfig, vram_budget: str) -> ExpertBank:
@@ -508,10 +582,14 @@ def _build_real(args: argparse.Namespace) -> RealChatSession | None:
         print(f"ferd-chat: VRAM hot tier refused: {err}", file=sys.stderr)
         return None
     try:
+        ple, ple_mode = _build_ple(cfg, bank.pin_budget_bytes, args.ple_host_table)
+    except ValueError as err:                # PleHostTable allocation guard
+        print(f"ferd-chat: PLE host table refused: {err}", file=sys.stderr)
+        return None
+    try:
         router = None if args.stock else _make_router(cfg)
         calibration = ("stock router: observers off" if router is None
                        else _apply_observers(router, args))
-        ple, ple_mode = _build_ple(cfg, bank.pin_budget_bytes)
         return RealChatSession(args, cfg, router, bank, ple, ple_mode, calibration)
     except ChatSetupError as err:
         print(f"ferd-chat: {err}", file=sys.stderr)

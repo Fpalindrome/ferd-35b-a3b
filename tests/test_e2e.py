@@ -16,7 +16,12 @@ def full_chain(cfg, seed):
     for L in range(cfg.num_hidden_layers):
         route = router.forward_layer(L, x, stock_probs=stock, irritation_in=irr,
                                      history_mask=hist)
-        outs.append((route.weights, route.expert_idx)); irr = route.irritation.mean()
+        # LayerRoute contract: a silent row dispatches nothing and its irritation
+        # describes a committee that was never dispatched, so the chain hands the
+        # next layer a masked mean (or nothing at all).
+        routed = ~route.skipped
+        irr = route.irritation[routed].mean() if bool(routed.any()) else None
+        outs.append((route.weights, route.expert_idx))
     return router, outs
 
 

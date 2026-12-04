@@ -369,9 +369,10 @@ class LuhmannObserverPack(nn.Module):
         """Restore ``rel_mem`` from ``rel_mem_base`` bitwise.
 
         The session layer of the two-timescale memory is dropped; the base layer
-        (the calibrated alliance structure, persisted in
-        ``observers.safetensors``) stays untouched, so an eval arm starts from
-        that structure instead of from whatever the previous chat co-observed.
+        (the alliance prior the pack was built with, persisted in
+        ``observers.safetensors``) stays untouched — calibration fits the poles
+        and never writes it — so an eval arm starts from that prior instead of
+        from whatever the previous chat co-observed.
         """
         self.rel_mem.copy_(self.rel_mem_base)
 
@@ -670,10 +671,12 @@ class LuhmannRouter(nn.Module):
 
         ``rel_mem`` returns to ``rel_mem_base`` bitwise in every layer and the
         silence counters restart: an eval arm or a benchmark pass starts from the
-        calibrated alliance structure rather than from the previous chat's
-        co-observations. ``rel_mem_base``, ``ema_win`` and the parameters are
-        deliberately untouched — the win-rate prior is the slower timescale and
-        survives a session boundary.
+        alliance prior rather than from the previous chat's co-observations.
+        ``rel_mem_base`` (that prior — set at pack construction, persisted by
+        :func:`ferd_35b_a3b.ridge.save_observers`, never written by calibration),
+        ``ema_win`` and the parameters are deliberately untouched — the win-rate
+        prior is the slower timescale and survives a session boundary, so a
+        replay needs a freshly constructed router, not a reset one.
         """
         for pack in self.packs:
             pack.reset_session()

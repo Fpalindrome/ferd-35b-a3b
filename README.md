@@ -20,7 +20,7 @@ dtype `bfloat16`.
 | `config.py` | Single source of truth for dims, router hyperparameters and memory budgets (stdlib only, so CLIs build a config without torch). |
 | `luhmann.py` | `LuhmannObserverPack` (dual poles `a_pos`/`a_neg`, clarity `d_e = ⟨s_pos W_q, u_e⟩ − β_neg·⟨s_neg W_q, u_e⟩`, resonance gate / operational silence, Stage A competence screen, Stage B1 peer election with stance repulsion, two-timescale `rel_mem`), `LuhmannRouter` (per-layer routing, irritation coupling, `reset_session`, stock-router parity), `CompetenceSenate` (training-only cross-band specialization loss). |
 | `host_bank.py` | `ExpertBank`: bf16 layer anchors → VRAM LRU hot tier → pinned int4 host tier, all budget-guarded before allocation. |
-| `ple_offload.py` | `PleHostTable` + `ngram_ids`: the n-gram/PLE embedding table stays in host DRAM; only gathered `[B, T, 2048]` blocks cross PCIe. |
+| `ple_offload.py` | `PleHostTable` + `ngram_ids`: the n-gram/PLE embedding table in host DRAM, opt-in through `chat.py --ple-host-table`; only gathered `[B, T, 2048]` blocks cross PCIe. |
 | `ridge.py` | Closed-form dual-pole ridge calibration (`collect_pairs` → `calibrate` → `save_observers` / `load_observers`), float32 throughout. |
 | `scripts/calibrate.py` | Calibration CLI: one corpus pass caches `(X, Y_pos, Y_neg)` per layer, then one `[H, H]` solve per pole. |
 | `scripts/run_eval_arm.py` | Atomic per-arm eval ladder with the offline verdict gate and GPU/host guards. |
@@ -114,7 +114,7 @@ At stock dims one routed expert is `3 × 2048 × 512` = 3.15 M elements —
 | Layer competence anchors (bf16, 1 expert/layer) | VRAM, LRU-pinned, never evicted, zero quantization error | 40 × 6.0 MiB = **240 MiB** | charged to the hot tier |
 | Hot experts (bf16 LRU + 2-slot prefetch) | VRAM | `free VRAM − vram_reserve_mib` | `--vram-budget auto` / `cfg.vram_reserve_mib = 1536` |
 | Cold experts (int4 + per-row scale) | page-locked host DDR5 | 256 × 1.5 MiB = 0.375 GiB/layer → **15.0 GiB** for all 40 layers (≈ +120 MiB of float32 row scales) | `cfg.host_pin_budget_gb = 16.0`, hard-capped by `host_pin_hard_cap_gb = 24.0` |
-| PLE / n-gram embedding table | host DDR5; pageable at stock size | 10,000,000 × 2048 bf16 = 40.96 GB (38.1 GiB) → over the pin cap, so `ple_mode = "paged"` | estimated before allocation in `chat.py` |
+| PLE / n-gram embedding table | device-resident by default; host DDR5 only when `--ple-host-table` opts in | 10,000,000 × 2048 bf16 = 40.96 GB (38.1 GiB) → over the pin cap, so a stock-shape opt-in exits 2 instead of reserving it | `cfg.host_pin_budget_gb` via the bank's effective budget |
 | Observers + memories | VRAM-resident | 2 × 256 × 2048 poles × 40 layers = 160 MiB fp32; `rel_mem` + `rel_mem_base` = 10 MiB each | always resident |
 
 Safety caps, enforced rather than advisory:
@@ -123,8 +123,10 @@ Safety caps, enforced rather than advisory:
   tiers against `min(host_pin_budget_gb, host_pin_hard_cap_gb)` and refuses a
   tier that would breach it; a single tier over budget raises before anything is
   allocated. `run_eval_arm.py --host-pin-budget-gb` above the cap exits 2.
-  Chat keeps the stock PLE table pageable rather than lifting it into pin
-  territory.
+  Chat leaves the PLE table where the checkpoint put it unless
+  `--ple-host-table auto|PATH` opts in, and then sizes the allocation guard with
+  that same effective budget: at stock shape the offload is refused with exit 2
+  rather than reserving 41 GB of host RAM per process.
 - **Refuse-without-CUDA.** The real paths never degrade silently:
   `chat.py` and `calibrate.py` exit 2 when no CUDA device is visible, and
   `run_eval_arm.py` exits 2 unless `nvidia-smi` reports a card with at most
@@ -158,7 +160,9 @@ you> <prompt>            streamed answer, then tok/s / silence / cache line
 Useful flags: `--stock` (bit-exact native routing, observers off),
 `--resonance-threshold τ`, `--vram-budget auto|GiB`,
 `--anchor-layer L` (promote layer `L`'s first streamed top-1 expert to a
-permanent bf16 anchor), `--observers PATH`, `--no-thinking`,
+permanent bf16 anchor), `--observers PATH`,
+`--ple-host-table auto|PATH` (opt in to host-resident n-gram/PLE offload;
+default `ple_mode: "off"`, i.e. the table stays on the device), `--no-thinking`,
 `--max-new-tokens`.
 
 ## API
@@ -181,7 +185,9 @@ router.reset_session()   # rel_mem -> rel_mem_base bitwise, counters zeroed
 ## Determinism
 
 `reset_session()` restores the alliance memory bitwise: every pack's `rel_mem`
-returns byte-for-byte to its calibrated `rel_mem_base` and the silence counters
+returns byte-for-byte to its base alliance prior `rel_mem_base` (set at pack
+construction and persisted by `save_observers`; calibration fits the poles and
+never writes it) and the silence counters
 restart (`tests/test_rel_mem.py::test_reset_session_bitwise`,
 `test_router_reset_zeroes_counters`, and across the whole router in
 `tests/test_e2e.py::test_reset_session_restores_rel_mem_bitwise`). It is **not**

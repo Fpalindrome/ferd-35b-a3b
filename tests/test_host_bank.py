@@ -1,4 +1,4 @@
-import math, pytest, torch
+import pytest, torch
 from ferd_35b_a3b.config import FerdConfig
 from ferd_35b_a3b.host_bank import (pack_int4, unpack_int4, auto_vram_budget,
                                     VramLruCache, PinnedExpertTier, ExpertBank)
@@ -129,3 +129,46 @@ def test_expert_bank_anchor_never_evicted_hot_cache_cold():
     got = bank.load(0, 7, lambda: torch.zeros_like(_slot()))
     assert torch.equal(got, bank._anchors[(0, 7)].to(torch.bfloat16))   # anchors: zero quantization error
     st = bank.stats(); assert st["cache"]["pinned_bytes"] >= slot_bytes
+
+def test_prefetch_stages_two_slots_and_consumes_once(tiny_cfg):
+    """Prefetch fills a slot from weight_fn, the 2-slot window evicts the oldest,
+    and load() takes the staged tensor exactly once (then the hot cache)."""
+    tiny_cfg.vram_reserve_mib = 0             # test needs a tiny usable budget
+    bank = ExpertBank(tiny_cfg, mem_info=lambda: (8 << 20, 16 << 20), device="cpu")
+    reads = []
+
+    def reader(expert):
+        def make():
+            reads.append(expert)
+            return torch.full((2, tiny_cfg.moe_intermediate_size), float(expert))
+        return make
+
+    bank.prefetch(0, 7, reader(7))
+    bank.prefetch(0, 8, reader(8))
+    assert reads == [7, 8] and bank.stats()["prefetch_slots"] == 2
+
+    bank.prefetch(0, 9, reader(9))                 # newest first, oldest evicted
+    assert reads == [7, 8, 9] and bank.stats()["prefetch_slots"] == 2
+
+    got8 = bank.load(0, 8, weight_fn=reader(108))  # slot hit: weight_fn not called
+    assert reads == [7, 8, 9]
+    assert bank.stats()["prefetch_slots"] == 1
+    assert torch.equal(got8, torch.full((2, tiny_cfg.moe_intermediate_size), 8.0))
+
+    again = bank.load(0, 8, weight_fn=reader(208))  # hot cache: no re-read, no re-take
+    assert reads == [7, 8, 9]
+    assert torch.equal(again, got8)
+
+    bank.load(0, 7, weight_fn=reader(107))          # evicted slot -> real read
+    assert reads == [7, 8, 9, 107]
+
+def test_host_tier_budget_reports_the_bank_aggregate(tiny_cfg):
+    """The budget line is the bank-wide pin budget (what the tiers share), not the
+    sum of per-tier budgets, which grows with every layer and reads like a leak."""
+    tiny_cfg.vram_reserve_mib = 0
+    bank = ExpertBank(tiny_cfg, mem_info=lambda: (8 << 20, 16 << 20), device="cpu")
+    w = lambda: torch.zeros(2, tiny_cfg.moe_intermediate_size)
+    bank.load(0, 1, w); bank.load(1, 2, w)
+    stats = bank.stats()
+    assert stats["host_tier_budget_bytes"] == bank.pin_budget_bytes
+    assert stats["host_tier_bytes"] > 0

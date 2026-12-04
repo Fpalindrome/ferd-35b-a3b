@@ -76,8 +76,8 @@ def _stub_real_path(monkeypatch, tmp_path):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(chat, "_make_bank",
                         lambda cfg, budget: SimpleNamespace(pin_budget_bytes=1 << 20))
-    monkeypatch.setattr(chat, "_build_ple",
-                        lambda cfg, pin: (SimpleNamespace(), "paged"))
+    # _build_ple is deliberately NOT stubbed: with no --ple-host-table it builds
+    # nothing, which is exactly the default these tests must keep.
 
 
 def test_model_load_failure_exits_2_without_traceback(monkeypatch, capsys, tmp_path):
@@ -303,3 +303,81 @@ def test_status_payload_carries_calibration_note():
     payload = chat.status_payload({"tok_s": 2.0, "n_tokens": 4}, {}, {"cache": {}}, "paged",
                                   "uncalibrated (no observers file)")
     assert payload["calibration"].startswith("uncalibrated")
+
+
+# --- PLE host offload: explicit opt-in, budget-guarded, actually wired
+
+def test_build_ple_off_by_default_and_guarded_when_opted_in():
+    cfg = _tiny_chat_cfg()                     # 64 rows x 8 dim bf16 = 1024 B
+    table, mode = chat._build_ple(cfg, 1 << 20, None)
+    assert table is None and mode == "off"     # no allocation without the flag
+
+    table, mode = chat._build_ple(cfg, 1 << 20, "auto")
+    assert (table.rows, table.dim) == (cfg.ngram_vocab_size_base, cfg.ple_embed_dim)
+    assert mode in ("pinned", "paged")         # paged: no CUDA in the test process
+
+    with pytest.raises(ValueError, match="host-pin budget exceeded"):
+        chat._build_ple(cfg, 512, "auto")      # guard fires before any allocation
+
+
+def test_ple_opt_in_refuses_over_budget_before_allocating(monkeypatch, capsys, tmp_path):
+    """The stock n-gram table is 10,000,000 x 2048 bf16 = 40.96 GB: the guard must
+    refuse it (rc 2, PLE-specific) instead of committing 41 GB of host RAM."""
+    class _StockPleCfg:
+        @staticmethod
+        def from_pretrained(model_id):
+            cfg = _tiny_chat_cfg()
+            cfg.ngram_vocab_size_base = 10_000_000
+            cfg.ple_embed_dim = 2048
+            return cfg
+
+    _stub_real_path(monkeypatch, tmp_path)      # bank stub pins budget at 1 MiB
+    monkeypatch.setattr(chat, "FerdConfig", _StockPleCfg)
+    rc = chat.main(["--ple-host-table", "auto", "--prompt", "hi"])
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert "PLE host table refused" in err and "could not load" not in err
+    assert "Traceback" not in err
+
+
+def test_wire_ple_host_table_replaces_matching_embeddings():
+    from ferd_35b_a3b.ple_offload import PleHostTable
+
+    rows, dim = 12, 4
+    table = PleHostTable(rows, dim, torch.float32, pin_memory=False, budget_gb=1.0)
+    table.embeddings.copy_(torch.arange(rows * dim, dtype=torch.float32).reshape(rows, dim))
+
+    class _Ple(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("weight", torch.zeros(rows, dim))   # deliberately wrong rows
+
+        def forward(self, ids):
+            return self.weight[ids]
+
+    class _Net(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.ple = _Ple()
+            self.gate = torch.nn.Linear(3, 3)
+
+    net = _Net()
+    assert chat._wire_ple_host_table(net, table) == 1
+    ids = torch.tensor([[0, 5, 11]])
+    out = net.ple(ids)
+    assert torch.equal(out, table.embeddings[ids])           # served from host DRAM
+    assert not torch.equal(out, net.ple.weight[ids])         # parameter no longer read
+    assert torch.equal(net.gate(torch.ones(3)), net.gate(torch.ones(3)))
+
+
+def test_wire_ple_host_table_refuses_a_model_without_one():
+    from ferd_35b_a3b.ple_offload import PleHostTable
+
+    table = PleHostTable(12, 4, torch.float32, pin_memory=False, budget_gb=1.0)
+    with pytest.raises(chat.ChatSetupError, match="no PLE embedding"):
+        chat._wire_ple_host_table(torch.nn.Module(), table)
+
+
+def test_status_reports_ple_off_by_default():
+    payload = chat.status_payload({"tok_s": 1.0}, {}, {"cache": {}}, "off", "uncalibrated")
+    assert payload["ple_mode"] == "off"

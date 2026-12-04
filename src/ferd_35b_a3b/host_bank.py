@@ -12,7 +12,7 @@ tiers sized for a single consumer card (8 GB RX 9070 / 24 GB RTX 3090):
 * **VRAM LRU hot-expert cache** (:class:`VramLruCache`) — bf16 experts, capacity
   from :func:`auto_vram_budget` (``torch.cuda.mem_get_info`` free bytes minus
   ``--vram-reserve-mib``), anchors charged against that capacity as they are
-  pinned, plus a two-slot prefetch buffer.
+  pinned, plus a two-slot prefetch buffer staged with non-blocking copies.
 * **Pinned DDR5 host tier** (:class:`PinnedExpertTier`) — every cold expert in
   int4 (:func:`pack_int4`), i.e. ``3 * 2048 * 512 / 2`` = 1.5 MiB each, so all
   40 layers x 256 experts = **15.0 GiB** fit the **16 GiB** default
@@ -377,7 +377,13 @@ class ExpertBank:
         self._cache = VramLruCache(self.capacity_bytes)
         self._tiers: dict[int, PinnedExpertTier] = {}
         self._anchors: dict[_Key, torch.Tensor] = {}
-        self._prefetch: list[tuple[_Key, torch.Tensor]] = []
+        self._prefetch: list[tuple[_Key, torch.Tensor, "torch.cuda.Event | None"]] = []
+        #: High-priority side stream for prefetch copies, CUDA only: host→device
+        #: traffic then overlaps the layer ahead instead of stalling the expert
+        #: call. ``None`` on the host path, where there is no transfer to hide.
+        self._prefetch_stream = (torch.cuda.Stream(device=torch.device(device),
+                                                   priority=-1)
+                                 if device != "cpu" else None)
 
     def anchor(self, layer: int, expert: int, weight: torch.Tensor) -> torch.Tensor:
         """Make one expert per layer permanently resident in bf16.
@@ -426,16 +432,28 @@ class ExpertBank:
     def prefetch(self, layer: int, expert: int, weight_fn: Callable[[], torch.Tensor]) -> None:
         """Stage an upcoming expert in the two-slot prefetch buffer (newest first).
 
-        On the CPU path this is just a synchronous read: there is no PCIe
-        transfer to hide, so the slot fills where it is called. On a CUDA device
-        the same two slots drive a high-priority side stream — ``weight_fn``
-        dequantizes on the compute stream, the copy lands with
-        ``non_blocking=True``, and :meth:`load` consumes the slot so the H2D
-        traffic overlaps GDN/QSA attention instead of stalling the expert call.
+        ``weight_fn`` runs here — dequantize or read — and the copy into the slot
+        is issued with ``non_blocking=True``. On a CUDA device that copy is
+        enqueued on a high-priority side stream and stamped with an event, so the
+        PCIe transfer overlaps the compute of the layer ahead instead of
+        serializing into the expert call; :meth:`load` waits on the event before
+        consuming the slot, so a staged tensor is never read half-copied. On the
+        host path there is no PCIe hop to hide — the same call completes where it
+        is called — but the API is deliberately identical, which is why
+        :meth:`_to_device` passes ``non_blocking=True`` unconditionally.
         """
         key = (layer, expert)
         self._prefetch = [slot for slot in self._prefetch if slot[0] != key]
-        self._prefetch.append((key, self._to_device(weight_fn())))
+        weight = weight_fn()
+        event: torch.cuda.Event | None = None
+        if self._prefetch_stream is not None:
+            with torch.cuda.stream(self._prefetch_stream):
+                staged = self._to_device(weight)
+                event = torch.cuda.Event()
+                event.record(self._prefetch_stream)
+        else:
+            staged = self._to_device(weight)
+        self._prefetch.append((key, staged, event))
         if len(self._prefetch) > _PREFETCH_SLOTS:
             self._prefetch.pop(0)
 
@@ -447,7 +465,9 @@ class ExpertBank:
             "anchors": len(self._anchors),
             "anchor_bytes": sum(t.numel() * t.element_size() for t in self._anchors.values()),
             "host_tier_bytes": sum(tier.nbytes for tier in self._tiers.values()),
-            "host_tier_budget_bytes": sum(t.budget_bytes for t in self._tiers.values()),
+            # Bank-wide pin budget (what every tier shares), not the sum of the
+            # per-tier budgets: that grows with every layer and reads like a leak.
+            "host_tier_budget_bytes": self.pin_budget_bytes,
             "prefetch_slots": len(self._prefetch),
         }
 
@@ -483,12 +503,24 @@ class ExpertBank:
     def _pop_prefetch(self, key: _Key) -> torch.Tensor | None:
         for i in range(len(self._prefetch) - 1, -1, -1):
             if self._prefetch[i][0] == key:
-                return self._prefetch.pop(i)[1]
+                _key, staged, event = self._prefetch.pop(i)
+                if event is not None:
+                    # The copy was enqueued on the prefetch stream; order the
+                    # consuming stream behind it before anyone reads the slot.
+                    torch.cuda.current_stream().wait_event(event)
+                return staged
         return None
 
     def _to_device(self, weight: torch.Tensor) -> torch.Tensor:
+        """bf16 + device copy, issued with ``non_blocking=True``.
+
+        Every copy here is consumed on the stream that issued it (or ordered
+        behind the prefetch stream by :meth:`_pop_prefetch`), so the flag is
+        always safe; on the host path it is simply inert, which keeps the
+        prefetch code device-agnostic.
+        """
         if weight.dtype != torch.bfloat16:
-            weight = weight.to(torch.bfloat16)
+            weight = weight.to(torch.bfloat16, non_blocking=True)
         if self.device != "cpu":
-            weight = weight.to(self.device)
+            weight = weight.to(self.device, non_blocking=True)
         return weight

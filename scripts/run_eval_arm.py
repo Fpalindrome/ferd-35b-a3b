@@ -23,8 +23,10 @@ Two paths:
 
 ``--arm all`` fans out one subprocess per arm, passing the parent's
 environment (``CUDA_VISIBLE_DEVICES`` included) through untouched.
-``--verdict`` applies the offline gate from :func:`check_verdict` after the
-metrics are written: gate failures exit 1, missing metrics fail closed.
+``--verdict`` applies the offline gate after the metrics are written:
+:func:`check_bench_verdict` for a benchmark run, so each bench is gated against
+**its own** ``stock_ppl``, and :func:`check_verdict` for the tiny dry-run
+metrics. Gate failures exit 1, missing metrics fail closed.
 """
 
 from __future__ import annotations
@@ -219,8 +221,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--ctx-len", type=int, default=None,
                    help="context length for context-window benches (mrcr)")
     p.add_argument("--verdict", action="store_true",
-                   help="apply check_verdict after writing metrics; "
-                        "failures exit 1")
+                   help="apply the verdict gate after writing metrics "
+                        "(per-bench for benchmarks); failures exit 1")
     p.add_argument("--dry-run-tiny", type=int, default=0, metavar="N",
                    help="CPU smoke: route N synthetic tokens through a "
                         "random-state router, no model load, no GPU")

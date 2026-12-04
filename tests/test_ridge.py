@@ -227,3 +227,102 @@ def test_load_observers_shape_mismatch_raises(tiny_cfg, tmp_path):
     save_file(tensors, path)
     with pytest.raises(ValueError, match="L0.a_pos"):
         load_observers(path, LuhmannRouter(tiny_cfg))
+
+
+# --- senate refinement (spec 4): the pass must actually run
+
+
+def _band_cfg():
+    """12 layers spans the syntactic and semantic depth bands, so the senate is
+    active; tiny dims keep the refinement forwards cheap on CPU."""
+    return FerdConfig(num_hidden_layers=12, num_experts=16, hidden_size=32,
+                      moe_intermediate_size=8, rank_identity=8, observer_dim=8,
+                      local_candidates=8, top_k=4)
+
+
+def _shared_pairs(cfg):
+    """One hidden stream shared by every layer: the fitted poles come out the
+    same everywhere, so the senate's cross-band penalty is real (cos ~ 1)
+    instead of an empty relu."""
+    torch.manual_seed(1)
+    X = torch.randn(48, cfg.hidden_size)
+    Yp = torch.rand(48, cfg.num_experts)
+    return {L: (X, Yp, 1.0 - Yp) for L in range(cfg.num_hidden_layers)}
+
+
+def test_calibrate_senate_refinement_actually_refines(tmp_path):
+    cfg = _band_cfg()
+    pairs = _shared_pairs(cfg)
+
+    def build():
+        torch.manual_seed(0)
+        router = LuhmannRouter(cfg)
+        router.eval()                       # inference-time calibration
+        return router
+
+    plain = build()
+    calibrate(plain, pairs, lam=1.0, out_dir=str(tmp_path / "plain"),
+              senate_refine_steps=0)
+    refined = build()
+    report = calibrate(refined, pairs, lam=1.0, out_dir=str(tmp_path / "refined"),
+                       senate_refine_steps=2)
+
+    refine = report["senate_refine"]
+    assert refine["steps_requested"] == 2 and refine["steps_run"] == 2
+    assert refine["loss_start"] > 0.0
+    assert refine["loss_end"] <= refine["loss_start"]
+    # Same seed, same pairs: any pole difference is the refinement, and it needs
+    # a live rep graph per step (a second backward through the first graph raises).
+    assert not torch.equal(plain.packs[0].a_pos, refined.packs[0].a_pos)
+    assert not refined.training                     # prior mode restored
+
+
+def test_calibrate_refinement_breaks_when_senate_declines(tmp_path, tiny_cfg):
+    """Single-band (4-layer) config: reps exist but the cross-band mask is empty,
+    so the pass is a reported no-op rather than an error or a NaN."""
+    torch.manual_seed(0)
+    router = LuhmannRouter(tiny_cfg); router.eval()
+    pairs = {L: (torch.randn(24, tiny_cfg.hidden_size),
+                 torch.rand(24, tiny_cfg.num_experts),
+                 torch.rand(24, tiny_cfg.num_experts))
+             for L in range(tiny_cfg.num_hidden_layers)}
+    report = calibrate(router, pairs, lam=1.0, out_dir=str(tmp_path),
+                       senate_refine_steps=2)
+    assert report["senate_refine"]["steps_requested"] == 2
+    assert report["senate_refine"]["steps_run"] == 0
+    assert report["senate_refine"]["loss_start"] is None
+    assert torch.isfinite(router.packs[0].a_pos).all()
+
+
+def test_calibrate_clamps_refine_steps_instead_of_raising(tmp_path):
+    cfg = _band_cfg()
+    torch.manual_seed(0)
+    router = LuhmannRouter(cfg); router.eval()
+    report = calibrate(router, _shared_pairs(cfg), lam=1.0, out_dir=str(tmp_path),
+                       senate_refine_steps=9)
+    assert report["senate_refine"]["steps_requested"] == 9
+    assert report["senate_refine"]["steps_run"] == 3      # clamped to the 0..3 window
+
+    torch.manual_seed(0)
+    router = LuhmannRouter(cfg); router.eval()
+    report = calibrate(router, _shared_pairs(cfg), lam=1.0, out_dir=str(tmp_path),
+                       senate_refine_steps=-2)
+    assert report["senate_refine"]["steps_requested"] == -2
+    assert report["senate_refine"]["steps_run"] == 0
+
+
+def test_calibrate_cli_model_load_failure_exits_2(tmp_path, monkeypatch, capsys):
+    """A checkpoint that cannot be loaded is a refusal (rc 2, one line), not a
+    traceback from inside transformers."""
+    import calibrate as calibrate_cli
+
+    corpus = tmp_path / "corpus.txt"
+    corpus.write_text("hello there general kenobi", encoding="utf-8")
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    with pytest.raises(SystemExit) as exc:
+        calibrate_cli.main(["--model", "nowhere/nope", "--corpus-file", str(corpus),
+                            "--out-dir", str(tmp_path)])
+    err = capsys.readouterr().err
+    assert exc.value.code == 2
+    assert "nowhere/nope" in err and "Traceback" not in err
