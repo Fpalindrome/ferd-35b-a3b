@@ -41,7 +41,8 @@ class LuhmannObserverPack(nn.Module):
         # Two sides of the distinction: what an expert marks, what it unmarks.
         self.a_pos = nn.Parameter(torch.randn(E, H) * 0.02)
         self.a_neg = nn.Parameter(torch.randn(E, H) * 0.02)
-        # Structural signature of each expert; u_e = struct_e row, L2-normalized.
+        # Structural signature of each expert in identity space; it is embedded
+        # by W_id into observer space to give the unit signature u_e.
         self.struct_e = nn.Parameter(torch.randn(E, ri) * 0.02)
 
         self.W_q = nn.Linear(H, od, bias=False)
@@ -68,13 +69,16 @@ class LuhmannObserverPack(nn.Module):
 
         ``d_e = <s_pos W_q, u_e> - beta_neg * <s_neg W_q, u_e>`` with the token
         observation ``s = x W_qᵀ`` read along each expert's marked (``P``) and
-        unmarked (``N``) form, projected on its normalized signature ``U``.
+        unmarked (``N``) form, projected on the expert's signature
+        ``u_e = normalize(struct_e W_idᵀ)``. ``W_id`` puts the signature in the
+        same observer space as the observation, so ``rank_identity`` and
+        ``observer_dim`` stay independent.
         """
         w_q = self.W_q.weight
         q = x @ w_q.T
         P = self.a_pos @ w_q.T
         N = self.a_neg @ w_q.T
-        U = F.normalize(self.struct_e, dim=-1)
+        U = F.normalize(self.W_id(self.struct_e), dim=-1)
         s_pos = torch.einsum("btr,er,er->bte", q, P, U)
         s_neg = torch.einsum("btr,er,er->bte", q, N, U)
         return s_pos - self.cfg.beta_neg * s_neg
