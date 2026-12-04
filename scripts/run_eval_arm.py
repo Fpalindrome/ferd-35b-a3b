@@ -33,6 +33,7 @@ import argparse
 import json
 import math
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -73,21 +74,6 @@ BENCH_ARMS: tuple[str, ...] = (
     "mmlu_redux", "gsm8k", "ifeval", "lcb", "humaneval", "mrcr",
 )
 
-# Verdict gate keys and how multiple bench results aggregate into one metric
-# (worst-case per gate, so aggregation can only ever fail closed harder).
-def _first_val(vals: list):
-    return vals[0]
-
-
-# Multiple benches feeding one verdict metric: aggregate the worst case per
-# gate (max ppl / max peak / min entropy / max stance); stock_ppl is the same
-# baseline everywhere, so the first occurrence wins.
-_VERDICT_AGG = {
-    "ppl": max, "stock_ppl": _first_val, "h_mean": min,
-    "stance_cos": max, "peak_mib": max,
-}
-
-
 def check_verdict(metrics: dict) -> list[str]:
     """Offline gate: ``ppl <= 1.08*stock_ppl``, ``h_mean >= 0.85``,
     ``stance_cos <= 0.30``, ``peak_mib <= 20480``.
@@ -99,8 +85,11 @@ def check_verdict(metrics: dict) -> list[str]:
 
     def get(key: str):
         val = metrics.get(key)
-        if val is None:
+        if val is None or (key == "stock_ppl" and val <= 0):
+            # A non-positive stock baseline is not a usable reference: treat
+            # it exactly like a missing one (fail closed).
             fails.append(f"{key} missing")
+            return None
         return val
 
     ppl = get("ppl")
@@ -116,6 +105,18 @@ def check_verdict(metrics: dict) -> list[str]:
         fails.append(f"stance_cos {stance_cos} > 0.30")
     if peak_mib is not None and peak_mib > 20480:
         fails.append(f"peak_mib {peak_mib} > 20480")
+    return fails
+
+
+def check_bench_verdict(bench_results: dict[str, dict]) -> list[str]:
+    """Per-bench verdict gate: every bench carries the full gate against **its
+    own** ``stock_ppl``, so one bench's ratio can never be diluted into
+    another's (a max-ppl/first-stock aggregate passes a bench that violates
+    its own 1.08 ratio). Any bench omitting a gate key fails closed."""
+    fails: list[str] = []
+    for bench, result in bench_results.items():
+        for msg in check_verdict(result):
+            fails.append(f"bench {bench}: {msg}")
     return fails
 
 
@@ -149,10 +150,12 @@ def run_bench(bench: str, runner, *, ctx_len: int | None = None) -> dict:
     """Run one benchmark ladder entry through an injected ``runner``.
 
     ``runner`` is either a callable ``runner(bench, ctx_len=...) -> dict`` (an
-    in-process harness on the GPU box, a stub in tests) or a command template
-    (sequence of strings) in which ``{arm}`` is replaced by the bench name and
-    ``{ctx_len}`` by the context length; its stdout must be one JSON metrics
-    object. ``mrcr`` requires ``ctx_len``.
+    in-process harness on the GPU box, a stub in tests) or a command template:
+    a string (``shlex``-split) or sequence of strings in which ``{arm}`` is
+    replaced by the bench name and ``{ctx_len}`` by the context length — a
+    template carrying ``{ctx_len}`` without one is refused, never fed the
+    literal ``"None"``. The command's stdout must be one JSON metrics object.
+    ``mrcr`` requires ``ctx_len``.
     """
     if bench not in BENCH_ARMS:
         raise ValueError(
@@ -163,9 +166,19 @@ def run_bench(bench: str, runner, *, ctx_len: int | None = None) -> dict:
     if callable(runner):
         result = runner(bench, ctx_len=ctx_len)
     else:
+        cmd = (
+            [tok.strip('"') for tok in shlex.split(runner, posix=False)]
+            if isinstance(runner, str)
+            else [str(tok) for tok in runner]
+        )
+        if any("{ctx_len}" in tok for tok in cmd) and ctx_len is None:
+            raise ValueError(
+                "bench command template uses {ctx_len} but no context length "
+                "was given: pass --ctx-len"
+            )
         cmd = [
             tok.replace("{arm}", bench).replace("{ctx_len}", str(ctx_len))
-            for tok in runner
+            for tok in cmd
         ]
         proc = subprocess.run(cmd, capture_output=True, text=True)
         if proc.returncode != 0:
@@ -294,7 +307,16 @@ def _run_dry_tiny(args: argparse.Namespace, overrides: dict) -> int:
             route = router.forward_layer(
                 layer, x, stock_probs=stock_probs, irritation_in=irritation
             )
-            irritation = route.irritation.mean()
+            # LayerRoute contract: a silent row's irritation is the
+            # pre-zeroing committee entropy, so chain it forward masked,
+            # exactly like weights/expert_idx; an all-silent grid hands
+            # no irritation to the next layer.
+            routed_rows = ~route.skipped
+            irritation = (
+                route.irritation[routed_rows].mean()
+                if bool(routed_rows.any())
+                else None
+            )
             arm_loss += _dispatch_loss(route.expert_idx, route.weights,
                                        cfg.num_experts)
             top = torch.topk(stock_probs, cfg.top_k, dim=-1)
@@ -367,7 +389,7 @@ def _run_real(args: argparse.Namespace, overrides: dict) -> int:
             file=sys.stderr,
         )
         return 2
-    runner = args.bench_runner.split()
+    runner = args.bench_runner  # string template; run_bench shlex-splits it
     benches = args.bench or list(BENCH_ARMS)
     if "mrcr" in benches and args.ctx_len is None:
         print(
@@ -385,21 +407,24 @@ def _run_real(args: argparse.Namespace, overrides: dict) -> int:
             print(f"ferd-eval-arm: {err}", file=sys.stderr)
             return 2
 
-    metrics: dict = {"arm": args.arm, "model": args.model, "benches": results}
-    for key, agg in _VERDICT_AGG.items():
-        vals = [r[key] for r in results.values() if r.get(key) is not None]
-        if vals:
-            metrics[key] = agg(vals)
-    return _finish(args, metrics)
+    metrics = {"arm": args.arm, "model": args.model, "benches": results}
+    return _finish(args, metrics, bench_results=results)
 
 
-def _finish(args: argparse.Namespace, metrics: dict) -> int:
+def _finish(
+    args: argparse.Namespace, metrics: dict,
+    bench_results: dict[str, dict] | None = None,
+) -> int:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     write_atomic(str(out_dir / f"{args.arm}.json"), metrics)
     print(json.dumps(metrics, indent=2))
     if args.verdict:
-        fails = check_verdict(metrics)
+        fails = (
+            check_bench_verdict(bench_results)
+            if bench_results is not None
+            else check_verdict(metrics)
+        )
         if fails:
             for fail in fails:
                 print(f"ferd-eval-arm: verdict FAIL: {fail}", file=sys.stderr)

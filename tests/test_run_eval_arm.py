@@ -51,3 +51,57 @@ def test_real_path_refuses_without_cuda(tmp_path, capsys, monkeypatch):
     assert rc == 2
     assert "GPU busy or absent" in capsys.readouterr().err
     assert not list(tmp_path.glob("*.json"))        # nothing written
+
+def test_verdict_per_bench_ratio_fails():
+    # Reviewer scenario: an aggregate max-ppl/first-stock_ppl gate would pass
+    # this pair; bench B's own 25/20 = 1.25 ratio must fail the 1.08 gate.
+    a = dict(ppl=100.0, stock_ppl=100.0, h_mean=0.9, stance_cos=0.2, peak_mib=20000)
+    b = dict(ppl=25.0, stock_ppl=20.0, h_mean=0.9, stance_cos=0.2, peak_mib=20000)
+    fails = ev.check_bench_verdict({"mmlu_redux": a, "gsm8k": b})
+    assert any("gsm8k" in m and "ppl" in m for m in fails)
+    assert not any("mmlu_redux" in m for m in fails)
+
+def test_verdict_per_bench_missing_key_fails_closed():
+    a = dict(ppl=100.0, stock_ppl=100.0, h_mean=0.9, stance_cos=0.2, peak_mib=20000)
+    incomplete = {k: v for k, v in a.items() if k != "h_mean"}
+    fails = ev.check_bench_verdict({"mmlu_redux": a, "gsm8k": incomplete})
+    assert any("gsm8k" in m and "h_mean missing" in m for m in fails)
+
+def test_check_verdict_rejects_nonpositive_stock_ppl():
+    m = dict(ppl=0.0, stock_ppl=0.0, h_mean=0.9, stance_cos=0.2, peak_mib=1)
+    assert any("stock_ppl" in f for f in ev.check_verdict(m))
+
+def test_smoke_irritation_masks_skipped(tmp_path, monkeypatch):
+    import torch
+    from ferd_35b_a3b.luhmann import LayerRoute
+    seen = []
+    class SilentRouter:
+        def __init__(self, cfg):
+            self.packs = [None] * cfg.num_hidden_layers
+        def eval(self):
+            return self
+        def forward_layer(self, layer, x, *, stock_probs=None, irritation_in=None):
+            seen.append(irritation_in)
+            t = x.shape[1]
+            return LayerRoute(
+                torch.zeros(1, t, 0, dtype=torch.long),
+                torch.zeros(1, t, 0),
+                torch.ones(1, t, dtype=torch.bool),
+                torch.full((1, t), 0.9),   # pre-zeroing entropy of silent rows
+            )
+    monkeypatch.setattr(ev, "LuhmannRouter", SilentRouter)
+    rc = ev.main(["--arm", "luhmann_v4_committee40", "--dry-run-tiny", "4",
+                  "--out-dir", str(tmp_path)])
+    assert rc == 0
+    assert seen[0] is None
+    assert all(v is None for v in seen[1:])  # all-silent layer leaks no irritation
+
+def test_command_template_runner():
+    ok = "import json; print(json.dumps({'score': 0.8}))"
+    exe = sys.executable.replace(os.sep, "/")
+    r = ev.run_bench("gsm8k", f'"{exe}" -c "{ok}"')       # shlex-split template
+    assert r == {"score": 0.8}
+    with pytest.raises(RuntimeError):
+        ev.run_bench("gsm8k", f'"{exe}" -c "import sys; sys.exit(3)"')
+    with pytest.raises(ValueError):                        # no literal "None"
+        ev.run_bench("gsm8k", f'"{exe}" -c "{ok}" {{ctx_len}}')
