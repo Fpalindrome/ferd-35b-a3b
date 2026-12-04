@@ -2,7 +2,10 @@ import json, math, torch, pytest
 from pathlib import Path
 from ferd_35b_a3b.config import FerdConfig
 from ferd_35b_a3b.luhmann import LuhmannRouter
-from ferd_35b_a3b.ridge import ridge_solve, collect_pairs, calibrate, save_observers
+from ferd_35b_a3b.ridge import (
+    ridge_solve, collect_pairs, calibrate, save_observers, load_observers,
+)
+from safetensors.torch import load_file, save_file
 
 def test_ridge_solve_recovers_linear_map():
     torch.manual_seed(0)
@@ -129,3 +132,57 @@ def test_calibrate_cli_refuses_real_model_without_cuda(tmp_path, monkeypatch):
     with pytest.raises(SystemExit) as exc:
         calibrate_cli.main(["--out-dir", str(tmp_path)])
     assert "CUDA" in str(exc.value)
+
+
+def test_load_observers_roundtrip_is_bitwise(tiny_cfg, tmp_path):
+    """save -> load reproduces the observer's inputs bit for bit, and the live
+    session delta stays out of the file (rel_mem comes back as rel_mem_base)."""
+    torch.manual_seed(3)
+    src = LuhmannRouter(tiny_cfg); src.eval()
+    for pack in src.packs:
+        pack.a_pos.data = pack.a_pos.data + 0.05
+        pack.W_id.weight.data = pack.W_id.weight.data * 1.3
+    save_observers(src, str(tmp_path))
+    for pack in src.packs:
+        pack.rel_mem.add_(0.5)                      # a session the file must not carry
+
+    torch.manual_seed(9)
+    dst = LuhmannRouter(tiny_cfg); dst.eval()
+    assert load_observers(tmp_path / "observers.safetensors", dst) == tiny_cfg.num_hidden_layers
+
+    x = torch.randn(1, 4, tiny_cfg.hidden_size)
+    for L in range(tiny_cfg.num_hidden_layers):
+        assert torch.equal(dst.packs[L].clarity(x), src.packs[L].clarity(x))
+        assert torch.equal(dst.packs[L].rel_mem_base, src.packs[L].rel_mem_base)
+        assert torch.equal(dst.packs[L].rel_mem, dst.packs[L].rel_mem_base)
+        assert torch.equal(dst.packs[L].m, src.packs[L].m)
+    assert not torch.equal(dst.packs[0].rel_mem, src.packs[0].rel_mem)
+
+
+def test_load_observers_accepts_a_directory(tiny_cfg, tmp_path):
+    src = LuhmannRouter(tiny_cfg)
+    save_observers(src, str(tmp_path))
+    dst = LuhmannRouter(tiny_cfg)
+    assert load_observers(tmp_path, dst) == tiny_cfg.num_hidden_layers
+
+
+def test_load_observers_missing_key_raises(tiny_cfg, tmp_path):
+    src = LuhmannRouter(tiny_cfg)
+    save_observers(src, str(tmp_path))
+    path = tmp_path / "observers.safetensors"
+    tensors = load_file(path)
+    del tensors[f"L{tiny_cfg.num_hidden_layers - 1}.W_id.weight"]
+    save_file(tensors, path)
+    with pytest.raises(KeyError, match="W_id.weight"):
+        load_observers(path, LuhmannRouter(tiny_cfg))
+
+
+def test_load_observers_shape_mismatch_raises(tiny_cfg, tmp_path):
+    src = LuhmannRouter(tiny_cfg)
+    save_observers(src, str(tmp_path))
+    path = tmp_path / "observers.safetensors"
+    tensors = load_file(path)
+    tensors["L0.a_pos"] = torch.zeros(3, 3)
+    save_file(tensors, path)
+    with pytest.raises(ValueError, match="L0.a_pos"):
+        load_observers(path, LuhmannRouter(tiny_cfg))

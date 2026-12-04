@@ -11,16 +11,28 @@ The real path requires a visible CUDA device and the ``[hf]`` extra. It wires
 MoE gate — clarity/silence counters and alliance memory advance on every
 streamed forward — an :class:`ExpertBank` hot tier sized by ``--vram-budget``,
 and the host-resident :class:`PleHostTable`. A table estimated past the
-effective host-pin budget (stock shape is ~37.3 GiB bf16, over both the 16 GiB
+effective host-pin budget (stock shape is ~38.2 GiB bf16, over both the 16 GiB
 default and the 24 GiB Windows cap) is built **pageable** with
 ``pin_memory=False``: page-locking it would breach the pin cap, while a
 host-paged ``gather`` just gives up copy overlap — never raise ``budget_gb``
 past the cap to keep pinning on. ``--anchor-layer L`` promotes layer ``L``'s
 first streamed top-1 expert to a permanent bf16 anchor in the bank.
 
+The observer packs start random unless ``observers.safetensors`` is loaded:
+``--observers PATH``, defaulting to ``checkpoints/observers.safetensors`` when
+``checkpoints/`` exists (:func:`ferd_35b_a3b.ridge.load_observers`). Running
+without it is allowed — ``/status`` then reports ``uncalibrated`` — but a path
+named on the command line that does not exist is a configuration error.
+
+Every expected failure mode (no CUDA, bad ``--vram-budget``, unreadable
+checkpoint shape, missing ``.mlp.gate``, unusable observer file) exits **2**
+with a one-line message on stderr, never a traceback, matching the CPU
+preflight. Observer hooks are removed on every exit path.
+
 REPL slash commands: ``/new`` (:meth:`LuhmannRouter.reset_session` + fresh
 conversation), ``/status`` (JSON: tok/s, router stats, bank stats, PLE pin
-mode), ``/save <path>`` (conversation + status atomically), ``/quit``.
+mode, calibration), ``/save <path>`` (conversation + status atomically),
+``/quit``.
 """
 
 from __future__ import annotations
@@ -73,6 +85,17 @@ _DRY_VOCAB = (
 )
 
 
+class ChatSetupError(RuntimeError):
+    """Mismatch between the CLI and the checkpoint that must exit 2.
+
+    Raised while wiring the real session (layer count, missing ``.mlp.gate``,
+    unreadable expert weights, unusable observer file) and from the observer
+    hooks during a streamed forward. :func:`main` reports it as one stderr line
+    with exit code 2 — the preflight's contract — instead of the exit code 1 a
+    bare ``SystemExit`` gives, or a traceback.
+    """
+
+
 class StreamingStats:
     """Wall-clock counters behind the live ``tok/s`` readout."""
 
@@ -115,6 +138,9 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--anchor-layer", type=int, action="append", default=[],
                     metavar="L", help="anchor layer L's first streamed top-1 "
                     "expert as permanent bf16 (repeatable)")
+    ap.add_argument("--observers", default=None, metavar="PATH",
+                    help="calibrated observer packs to load (default "
+                    "checkpoints/observers.safetensors when checkpoints/ exists)")
     ap.add_argument("--prompt", default=None, help="one-shot prompt (else REPL)")
     ap.add_argument("--dry-run", action="store_true",
                     help="CPU deterministic stream; no CUDA, no transformers")
@@ -132,8 +158,13 @@ def format_status(stats: dict, router_stats: dict, cache_stats: dict) -> str:
 
 
 def status_payload(stats: dict, router_stats: dict, bank_stats: dict,
-                   ple_mode: str) -> dict:
-    """The ``/status`` JSON shape: headline readouts plus raw component stats."""
+                   ple_mode: str, calibration: str) -> dict:
+    """The ``/status`` JSON shape: headline readouts plus raw component stats.
+
+    ``calibration`` names the observer packs actually in use, so an uncalibrated
+    run (random poles) is visible in the same readout as the pin mode rather
+    than looking like a calibrated one.
+    """
     cache = bank_stats.get("cache", {})
     return {
         "tok_s": stats.get("tok_s", 0.0),
@@ -141,6 +172,7 @@ def status_payload(stats: dict, router_stats: dict, bank_stats: dict,
         "silence_skip_rate": router_stats.get("silence_skip_rate", 0.0),
         "vram_cache_hit_rate": cache.get("hit_rate", 0.0),
         "ple_mode": ple_mode,
+        "calibration": calibration,
         "router": router_stats,
         "bank": bank_stats,
     }
@@ -177,7 +209,7 @@ class RealChatSession:
 
     def __init__(self, args: argparse.Namespace, cfg: FerdConfig,
                  router: LuhmannRouter | None, bank: ExpertBank,
-                 ple: PleHostTable, ple_mode: str) -> None:
+                 ple: PleHostTable, ple_mode: str, calibration: str) -> None:
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -187,6 +219,7 @@ class RealChatSession:
         self.bank = bank
         self.ple = ple
         self.ple_mode = ple_mode
+        self.calibration = calibration
         self.stats = StreamingStats()
         self.conv: list[dict] = []
         self.tokenizer = AutoTokenizer.from_pretrained(args.model)
@@ -195,8 +228,8 @@ class RealChatSession:
         backbone = getattr(self.model, "model", self.model)
         self.layers = getattr(backbone, "layers", None)
         if self.layers is None or len(self.layers) != cfg.num_hidden_layers:
-            raise SystemExit(
-                f"ferd-chat: expected {cfg.num_hidden_layers} decoder layers in "
+            raise ChatSetupError(
+                f"expected {cfg.num_hidden_layers} decoder layers in "
                 f"{args.model}, found {0 if self.layers is None else len(self.layers)};"
                 " cannot hook MoE routing."
             )
@@ -204,20 +237,26 @@ class RealChatSession:
         self._x = None
         self._irr: dict[int, float | None] = {}
         self._hooks = []
+        self._gen_error: Exception | None = None
         if router is not None:
             router.eval()
             for i in range(len(self.layers)):
                 mlp = getattr(self.layers[i], "mlp", None)
                 gate = getattr(mlp, "gate", None) if mlp is not None else None
                 if gate is None:
-                    for h in self._hooks:
-                        h.remove()
-                    raise SystemExit(
-                        f"ferd-chat: decoder layer {i} exposes no .mlp.gate; "
+                    self.close()                # half-hooked layers must not stay wired
+                    raise ChatSetupError(
+                        f"decoder layer {i} exposes no .mlp.gate; "
                         "cannot capture the stock router probabilities."
                     )
                 self._hooks.append(mlp.register_forward_pre_hook(self._pre_hook(i)))
                 self._hooks.append(gate.register_forward_hook(self._gate_hook(i)))
+
+    def close(self) -> None:
+        """Remove every observer hook (``try/finally`` owner in :func:`main`)."""
+        for hook in self._hooks:
+            hook.remove()
+        self._hooks.clear()
 
     def _pre_hook(self, i: int):
         def hook(_mod, inputs):
@@ -253,15 +292,15 @@ class RealChatSession:
             proj = experts[expert]
             parts = [proj.gate_proj.weight, proj.up_proj.weight, proj.down_proj.weight]
         except (TypeError, AttributeError, IndexError):
-            raise SystemExit(
-                f"ferd-chat: cannot read expert weights of layer {layer} "
+            raise ChatSetupError(
+                f"cannot read expert weights of layer {layer} "
                 f"(.mlp.experts[{expert}].gate/up/down_proj); --anchor-layer unsupported "
                 "for this checkpoint."
-            )
+            ) from None
         flat = torch.cat([p.data.reshape(-1) for p in parts])
         if flat.numel() != expert_elems(self.cfg):
-            raise SystemExit(
-                f"ferd-chat: layer {layer} expert {expert} flattens to "
+            raise ChatSetupError(
+                f"layer {layer} expert {expert} flattens to "
                 f"{flat.numel()} elems, expected {expert_elems(self.cfg)}"
             )
         try:
@@ -295,6 +334,12 @@ class RealChatSession:
             self.stats.tick(1)
         print(flush=True)
         thread.join()
+        if self._gen_error is not None:
+            # A fault inside the worker thread — an observer hook refusing the
+            # checkpoint, a failed forward — must not die silently there: it is
+            # re-raised here, where main reports it and exits 2.
+            error, self._gen_error = self._gen_error, None
+            raise error
         answer = "".join(pieces)
         self.conv.append({"role": "assistant", "content": answer})
         return answer
@@ -302,8 +347,11 @@ class RealChatSession:
     def _generate(self, **kwargs) -> None:
         import torch
 
-        with torch.no_grad():
-            self.model.generate(**kwargs)
+        try:
+            with torch.no_grad():
+                self.model.generate(**kwargs)
+        except Exception as err:            # hand the fault to reply(), not to the thread
+            self._gen_error = err
 
     def new_session(self) -> None:
         if self.router is not None:
@@ -314,13 +362,51 @@ class RealChatSession:
     def status(self) -> dict:
         router_stats = self.router.stats() if self.router is not None else {}
         return status_payload(self.stats.as_dict(), router_stats,
-                              self.bank.stats(), self.ple_mode)
+                              self.bank.stats(), self.ple_mode, self.calibration)
 
     def save(self, path: str) -> None:
         from run_eval_arm import write_atomic
 
         write_atomic(path, {"messages": self.conv, "status": self.status()})
         print(f"[saved {path}]")
+
+
+def _resolve_observers(args: argparse.Namespace) -> Path | None:
+    """Where the calibrated observer packs live, or ``None`` for random poles.
+
+    An explicit ``--observers`` always wins. The default only applies when a
+    ``checkpoints/`` directory exists, so a bare checkout starts uncalibrated
+    instead of failing on a file nobody produced.
+    """
+    if args.observers is not None:
+        return Path(args.observers)
+    default = Path("checkpoints") / "observers.safetensors"
+    return default if default.parent.is_dir() else None
+
+
+def _apply_observers(router: LuhmannRouter, args: argparse.Namespace) -> str:
+    """Load the saved packs into ``router``; return the ``/status`` note.
+
+    A named-but-missing file, or one that is not a complete observer file for
+    this model, is a configuration error (:class:`ChatSetupError` → exit 2);
+    running from random poles is allowed and simply reported as uncalibrated.
+    """
+    from ferd_35b_a3b.ridge import load_observers
+
+    path = _resolve_observers(args)
+    if path is None:
+        return ("uncalibrated: no observers file (run scripts/calibrate.py, "
+                "or pass --observers PATH)")
+    if not (path.is_file() or path.is_dir()):
+        raise ChatSetupError(
+            f"--observers {path} not found; run scripts/calibrate.py or drop the "
+            "flag to start from random poles"
+        )
+    try:
+        layers = load_observers(path, router)
+    except (KeyError, ValueError, OSError) as err:
+        raise ChatSetupError(f"cannot load observers from {path}: {err}") from err
+    return f"calibrated: {path} ({layers} layers)"
 
 
 def _build_ple(cfg: FerdConfig, pin_budget_bytes: int) -> tuple[PleHostTable, str]:
@@ -411,9 +497,18 @@ def _build_real(args: argparse.Namespace) -> RealChatSession | None:
     except ValueError as err:
         print(f"ferd-chat: VRAM hot tier refused: {err}", file=sys.stderr)
         return None
-    router = None if args.stock else _make_router(cfg)
-    ple, ple_mode = _build_ple(cfg, bank.pin_budget_bytes)
-    return RealChatSession(args, cfg, router, bank, ple, ple_mode)
+    try:
+        router = None if args.stock else _make_router(cfg)
+        calibration = ("stock router: observers off" if router is None
+                       else _apply_observers(router, args))
+        ple, ple_mode = _build_ple(cfg, bank.pin_budget_bytes)
+        return RealChatSession(args, cfg, router, bank, ple, ple_mode, calibration)
+    except ChatSetupError as err:
+        print(f"ferd-chat: {err}", file=sys.stderr)
+        return None
+    except (OSError, ValueError) as err:      # tokenizer / checkpoint load failure
+        print(f"ferd-chat: could not load {args.model}: {err}", file=sys.stderr)
+        return None
 
 
 def _make_router(cfg: FerdConfig):
@@ -472,11 +567,17 @@ def main(argv: list[str] | None = None) -> int:
     session = _build_real(args)
     if session is None:
         return 2
-    if args.prompt is not None:
-        session.reply(args.prompt)
-        print(_status_line(session))
-        return 0
-    return _repl(session)
+    try:
+        if args.prompt is not None:
+            session.reply(args.prompt)
+            print(_status_line(session))
+            return 0
+        return _repl(session)
+    except ChatSetupError as err:
+        print(f"ferd-chat: {err}", file=sys.stderr)
+        return 2
+    finally:
+        session.close()
 
 
 if __name__ == "__main__":

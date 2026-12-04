@@ -23,11 +23,27 @@ from pathlib import Path
 from typing import Iterable
 
 import torch
-from safetensors.torch import save_file
+from torch import Tensor
+from safetensors.torch import load_file, save_file
 
 from .luhmann import LuhmannRouter
 
-__all__ = ["ridge_solve", "collect_pairs", "calibrate", "save_observers"]
+__all__ = ["ridge_solve", "collect_pairs", "calibrate", "save_observers", "load_observers"]
+
+#: Per-pack tensors a saved observer file must carry, in the order the pack
+#: holds them: the fitted poles, the signature and the two projections that
+#: put it in observer space, the fixed identity embedding, and the pristine
+#: alliance layer a session reset restores.
+_PACK_TENSORS = ("a_pos", "a_neg", "struct_e", "W_q.weight", "W_id.weight", "m",
+                 "rel_mem_base")
+
+
+def _pack_tensor(pack, name: str) -> Tensor:
+    """``pack`` attribute for a :data:`_PACK_TENSORS` name (dotted = submodule)."""
+    if "." in name:
+        module, attr = name.split(".", 1)
+        return getattr(getattr(pack, module), attr)
+    return getattr(pack, name)
 
 
 def ridge_solve(X: torch.Tensor, Y: torch.Tensor, lam: float) -> torch.Tensor:
@@ -251,3 +267,53 @@ def save_observers(router: LuhmannRouter, out_dir: str) -> None:
     report = getattr(router, "_calibration_report", None)
     if report is not None:
         (out / "calibration_report.json").write_text(json.dumps(report, indent=2))
+
+
+def load_observers(path: str | Path, router: LuhmannRouter) -> int:
+    """Restore every observer pack from a :func:`save_observers` file, in place.
+
+    ``path`` is the ``observers.safetensors`` file itself, or the directory that
+    holds it. Every key of :data:`_PACK_TENSORS` must be present for every layer
+    of ``router.cfg``: a missing key means the file was written for a different
+    model or by an older writer, and a half-calibrated pack would route real
+    tokens through an uncalibrated observer, so the loader refuses with
+    :class:`KeyError` naming the keys. Shapes are checked the same way
+    (:class:`ValueError`) before anything is copied.
+
+    ``rel_mem_base`` lands in both buffers: live session memory is deliberately
+    not saved, and a freshly loaded router has no session yet — which is exactly
+    what :meth:`LuhmannRouter.reset_session` restores. ``ema_win`` and the rest
+    of the slow timescale are left as they are. Returns the number of layers
+    loaded.
+    """
+    file = Path(path)
+    if file.is_dir():
+        file = file / "observers.safetensors"
+    tensors = load_file(file)
+
+    expected = [f"L{L}.{name}"
+                for L in range(router.cfg.num_hidden_layers) for name in _PACK_TENSORS]
+    missing = [key for key in expected if key not in tensors]
+    if missing:
+        raise KeyError(
+            f"{file} is not a complete observer file for {router.cfg.num_hidden_layers} "
+            f"layers; missing keys: {', '.join(missing[:4])}"
+            + (f" (+{len(missing) - 4} more)" if len(missing) > 4 else "")
+        )
+
+    for L, pack in enumerate(router.packs):            # validate all, then write
+        for name in _PACK_TENSORS:
+            target = _pack_tensor(pack, name)
+            value = tensors[f"L{L}.{name}"]
+            if tuple(value.shape) != tuple(target.shape):
+                raise ValueError(
+                    f"{file}: L{L}.{name} is {tuple(value.shape)}, "
+                    f"expected {tuple(target.shape)}"
+                )
+
+    with torch.no_grad():
+        for L, pack in enumerate(router.packs):
+            for name in _PACK_TENSORS:
+                _pack_tensor(pack, name).copy_(tensors[f"L{L}.{name}"])
+            pack.rel_mem.copy_(pack.rel_mem_base)      # fresh session == calibrated base
+    return router.cfg.num_hidden_layers
