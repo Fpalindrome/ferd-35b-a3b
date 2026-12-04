@@ -10,9 +10,10 @@ bf16 expert weights it scores.
 Here the distinction is read two ways: ``clarity`` scores it per expert, and the
 selective-resonance gate (``resonance_skip``) turns a token whose clarity never
 resonates into operational silence — no routed expert dispatch for it.
-:class:`LuhmannRouter` owns one pack per MoE layer and applies that gate. Stage
-A screening, Stage B1 election, observation update and session reset arrive with
-their own tasks.
+:class:`LuhmannRouter` owns one pack per MoE layer and applies that gate. Stage A
+competence screening (``stage_a_scores`` / ``screen``) narrows those experts to a
+local candidate shortlist; Stage B1 election, observation update and session
+reset arrive with their own tasks.
 """
 
 from __future__ import annotations
@@ -24,6 +25,57 @@ import torch.nn.functional as F
 from torch import nn
 
 from .config import FerdConfig
+
+
+def decayed_cumsum(
+    mask: torch.Tensor,
+    gamma: float,
+    chunk: int = 1024,
+    dim: int = -2,
+) -> torch.Tensor:
+    """Causal geometric prefix sum ``F[t] = mask[t] + gamma * F[t - 1]`` along ``dim``.
+
+    Args:
+        mask: per-position event mass; non-float masks are read as float32.
+        gamma: per-step decay in ``[0, 1)``.
+        chunk: scan window; positions past one window carry into the next.
+        dim: axis to scan (negative dims allowed); the default ``-2`` is the
+            token axis of a ``[B, T, E]`` history mask.
+
+    Returns:
+        Float tensor of ``mask``'s shape holding the decayed running total.
+
+    The closed form of this recurrence is a ``[T, T]`` lower-triangular geometric
+    matrix, which the chunked scan never materializes: only one ``chunk``-wide
+    window is ever live, so memory stays ``O(mask)`` for any sequence length.
+    Inside a window the recurrence resolves by a ``log2(chunk)``-step parallel
+    scan — each step adds the value ``step`` positions back scaled by
+    ``gamma ** step`` — which is exact for the geometric kernel and avoids the
+    ``gamma ** -t`` rescaling that overflows once ``gamma < 1`` and the window is
+    long. Scanning is causal: position ``t`` only ever sees ``mask[.., t, ..]``
+    and its past.
+    """
+    assert chunk >= 1, f"chunk must be >= 1, got {chunk}"
+    if not mask.is_floating_point():
+        mask = mask.to(torch.float32)
+    if dim < 0:
+        dim += mask.dim()
+    total = mask.shape[dim]
+    out = torch.zeros_like(mask)
+    carry = None                                    # F of the position before the window
+    for start in range(0, total, chunk):
+        width = min(chunk, total - start)
+        block = mask.narrow(dim, start, width).clone()
+        if carry is not None:
+            block.narrow(dim, 0, 1).add_(carry * gamma)
+        step = 1
+        while step < width:                         # Hillis-Steele scan, exact weights
+            src = block.narrow(dim, 0, width - step) * (gamma ** step)
+            block.narrow(dim, step, width - step).add_(src)
+            step *= 2
+        out.narrow(dim, start, width).copy_(block)
+        carry = block.narrow(dim, width - 1, 1)
+    return out
 
 
 class LuhmannObserverPack(nn.Module):
@@ -99,6 +151,79 @@ class LuhmannObserverPack(nn.Module):
         if self.cfg.resonance_threshold <= 0:
             return torch.zeros(d.shape[:-1], dtype=torch.bool, device=d.device)
         return d.amax(dim=-1) < self.cfg.resonance_threshold
+
+    def stage_a_scores(
+        self,
+        d: torch.Tensor,
+        history_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Stage A competence score ``s [B, T, E]`` for clarity ``d [B, T, E]``.
+
+        ``s = d - lam_pop * log1p(ema_win) + eta_affinity * softmax(d) @ rel_mem -
+        alpha_f * decayed_cumsum(history_mask, gamma_tok, fatigue_chunk)``.
+
+        Clarity alone answers "does this distinction fit this token"; competence
+        also has to ask what that distinction has already cost the system:
+
+        * ``- lam_pop * log1p(ema_win)`` — the popularity prior. An expert with a
+          high streaming win rate is discounted, logarithmically so the penalty
+          stays bounded while the win counter grows.
+        * ``+ eta_affinity * softmax(d) @ rel_mem`` — autopoietic alliance
+          affinity: this token's own probable-expert distribution reads
+          ``rel_mem``, so past co-observation reshapes which distinctions are
+          worth marking now. Only ``rel_mem`` carries the alliance signal; ``m``
+          is an identity-space signature, not comparable with ``d``, and is never
+          dotted against it.
+        * ``- alpha_f * decayed_cumsum(history_mask, ...)`` — causal token
+          fatigue. ``history_mask [B, T, E]`` holds ``1.0`` where an expert won
+          that token slot; the geometric scan along the token axis charges an
+          expert for re-entering its own recent wins, and position ``t`` sees
+          only ``<= t``, so scores stay correct as a stream is appended.
+
+        The affinity term is skipped when ``eta_affinity == 0`` (no zero-weighted
+        matmul in the autograd graph) and the fatigue term only exists when
+        ``history_mask`` is supplied.
+        """
+        s = d - self.cfg.lam_pop * torch.log1p(self.ema_win)
+        if self.cfg.eta_affinity != 0.0:
+            s = s + self.cfg.eta_affinity * (torch.softmax(d, dim=-1) @ self.rel_mem)
+        if history_mask is not None:
+            s = s - self.cfg.alpha_f * decayed_cumsum(
+                history_mask, self.cfg.gamma_tok, self.cfg.fatigue_chunk
+            )
+        return s
+
+    def screen(
+        self,
+        d: torch.Tensor,
+        history_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Shortlist the ``K = min(cfg.local_candidates, E)`` best experts.
+
+        Returns ``LongTensor [B, T, K]`` of expert ids ranked by
+        :meth:`stage_a_scores` — the local candidate set Stage B1 elects from.
+        ``torch.topk`` picks each row's ``K`` highest-scoring experts, so ids are
+        distinct within a row: no expert is a candidate twice for one token.
+        """
+        s = self.stage_a_scores(d, history_mask=history_mask)
+        k = min(self.cfg.local_candidates, s.shape[-1])
+        return torch.topk(s, k, dim=-1).indices
+
+    def update_ema_win(self, expert_idx: torch.Tensor) -> None:
+        """Fold one batch of selections ``expert_idx [B, T, k]`` into ``ema_win``.
+
+        ``ema_win <- ema_win * cfg.ema_win_decay + bincount(counts per token)``:
+        every assignment slot contributes ``1 / expert_idx.numel()``, so
+        ``ema_win[e]`` is the decayed share of assignment slots expert ``e`` won
+        — batch-, length- and ``k``-invariant, and summing to 1 over experts for a
+        fresh buffer. ``ema_win_decay < 1`` lets a long chat forget early wins;
+        ``1.0`` makes the buffer a plain running mean of slot shares.
+        """
+        n = expert_idx.numel()
+        if n == 0:
+            return                                  # fully silent grid selects nothing
+        counts = torch.bincount(expert_idx.reshape(-1), minlength=self.cfg.num_experts)
+        self.ema_win.mul_(self.cfg.ema_win_decay).add_(counts.to(self.ema_win.dtype) / n)
 
 
 class LayerRoute(NamedTuple):
