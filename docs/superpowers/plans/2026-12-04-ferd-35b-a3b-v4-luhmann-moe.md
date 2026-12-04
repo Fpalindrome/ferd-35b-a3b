@@ -640,15 +640,15 @@ def test_pinned_tier_roundtrip():
     with pytest.raises(KeyError): tier.load(2)
 
 def test_expert_bank_anchor_never_evicted_hot_cache_cold():
-    cfg = FerdConfig()
+    cfg = FerdConfig(vram_reserve_mib=0)          # test needs a tiny usable budget
     slot_bytes = 64 * 4
-    bank = ExpertBank(cfg, mem_info=lambda: (10 * slot_bytes, 100 * slot_bytes), device="cpu")
+    bank = ExpertBank(cfg, mem_info=lambda: (40 * slot_bytes, 100 * slot_bytes), device="cpu")
     bank.anchor(0, 7, _slot())
     for L in range(1, 8):
         for e in range(6):
-            bank.load((L), e, lambda: _slot())
+            bank.load(L, e, lambda: _slot())
     got = bank.load(0, 7, lambda: torch.zeros_like(_slot()))
-    assert torch.equal(got, unpack_int4(*pack_int4(bank._anchors[(0, 7)])).to(torch.bfloat16) if False else bank._anchors[(0, 7)].to(torch.bfloat16))
+    assert torch.equal(got, bank._anchors[(0, 7)].to(torch.bfloat16))   # anchors: zero quantization error
     st = bank.stats(); assert st["cache"]["pinned_bytes"] >= slot_bytes
 ```
 
@@ -752,7 +752,7 @@ def test_collect_pairs_shapes_and_persistence(tiny_cfg, tmp_path):
     for L in range(tiny_cfg.num_hidden_layers):
         X, Yp, Yn = pairs[L]
         assert X.shape == (8, tiny_cfg.hidden_size) and Yp.shape == (8, tiny_cfg.num_experts)
-        assert torch.allclose(X @ torch.zeros(1), torch.zeros(8, 1))  # dtype f32 sanity
+        assert X.dtype == torch.float32
         assert torch.allclose(Yp + Yn, torch.ones_like(Yp), atol=1e-6)
         assert (tmp_path / f"layer_{L}.safetensors").exists()
 
@@ -862,7 +862,7 @@ def test_argparser_flags():
     ap = chat.build_argparser()
     a = ap.parse_args(["--stock", "--no-thinking", "--resonance-threshold", "0.05",
                        "--vram-budget", "auto"])
-    assert a.stock and not a.thinking if hasattr(a, "thinking") else a.no_thinking
+    assert a.stock and a.no_thinking
     assert a.resonance_threshold == 0.05 and a.vram_budget == "auto"
 
 def test_streaming_stats_rate():
@@ -930,7 +930,7 @@ def test_reset_session_bitwise_replay():
                      moe_intermediate_size=8, rank_identity=8, observer_dim=8,
                      local_candidates=8, top_k=4, resonance_threshold=0.02)
     r1, o1 = full_chain(cfg, 7)
-    assert r1.stats()["silence_skips"] >= 0
+    assert any(not torch.equal(p.rel_mem, p.rel_mem_base) for p in r1.packs)  # session layer diverged
     r1.reset_session()
     r2, o2 = full_chain(cfg, 7)          # fresh pack init, same seed
     assert torch.equal(o1[3][1], o2[3][1]) and torch.allclose(o1[3][0], o2[3][0], atol=0)
