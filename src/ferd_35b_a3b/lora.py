@@ -1,0 +1,189 @@
+"""Rank-``r`` LoRA deltas on the packed MoE experts (D2 co-adaptation).
+
+Qwen4-MoE keeps every layer's 256 experts as *packed* 3D parameters
+(``mlp.experts.gate_up_proj [E, 2I, H]`` and ``down_proj [E, H, I]``), not as
+per-expert ``nn.Linear`` modules, so the deltas live here as one parameter
+per projection per layer — ``A_gu [L, E, r, H]``, ``B_gu [L, E, 2I, r]``,
+``A_d [L, E, r, I]``, ``B_d [L, E, H, r]`` — and :meth:`ExpertLoRA.attach`
+replaces each experts module's forward with the stock dispatch loop plus the
+two low-rank terms per expert::
+
+    gu' = gate_up(x) + scale * (x A_gu[e]ᵀ) B_gu[e]ᵀ
+    ch' = silu(gate') * up'
+    out' = down(ch') + scale * (ch' A_d[e]ᵀ) B_d[e]ᵀ
+
+with ``scale = alpha / rank``. ``B`` starts at zero, so an attached LoRA is
+the identity until training moves it, and the frozen trunk parameters never
+receive gradients. ``top_k_weights`` may carry autograd (the Luhmann vote) —
+the patch preserves the graph so observer fine-tuning and expert co-adaptation
+train together.
+"""
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from safetensors import safe_open
+from safetensors.torch import load_file, save_file
+
+#: observer tensors mirrored into a co-adapted checkpoint, same keys as
+#: :func:`ferd_35b_a3b.ridge.save_observers`
+OBS_KEYS = ("a_pos", "a_neg", "struct_e", "W_q.weight", "W_id.weight", "m",
+            "rel_mem_base")
+
+
+class ExpertLoRA(nn.Module):
+    """Per-expert rank-``r`` deltas for every MoE layer of the checkpoint."""
+
+    def __init__(self, cfg, rank: int = 4, alpha: float = 8.0) -> None:
+        super().__init__()
+        if rank <= 0 or alpha <= 0:
+            raise ValueError("rank and alpha must be positive")
+        L = cfg.num_hidden_layers
+        E = cfg.num_experts
+        H = cfg.hidden_size
+        I = cfg.moe_intermediate_size
+        self.rank = rank
+        self.alpha = float(alpha)
+        self.scale = alpha / rank
+        self.A_gu = nn.Parameter(torch.empty(L, E, rank, H))
+        self.B_gu = nn.Parameter(torch.zeros(L, E, 2 * I, rank))
+        self.A_d = nn.Parameter(torch.empty(L, E, rank, I))
+        self.B_d = nn.Parameter(torch.zeros(L, E, H, rank))
+        for A in (self.A_gu, self.A_d):
+            nn.init.kaiming_uniform_(A.view(-1, A.shape[-1]), a=math.sqrt(5))
+
+    def attach(self, layers) -> list:
+        """Swap each ``layer.mlp.experts`` forward for the +delta version.
+
+        Returns ``[(experts_module, original_forward), ...]`` for callers that
+        want to restore. Raises if any layer lacks the packed expert
+        parameters — a dense-MLP layer cannot host expert LoRA.
+        """
+        handles = []
+        for li, layer in enumerate(layers):
+            experts = getattr(getattr(layer, "mlp", None), "experts", None)
+            if experts is None or not isinstance(
+                    getattr(experts, "gate_up_proj", None), nn.Parameter) \
+                    or not isinstance(getattr(experts, "down_proj", None),
+                                      nn.Parameter):
+                raise ValueError(
+                    f"decoder layer {li} exposes no packed .mlp.experts "
+                    "gate_up_proj/down_proj; cannot attach expert LoRA")
+            handles.append((experts, experts.forward))
+            experts.forward = _patched_forward(self, experts, li)
+        return handles
+
+
+def _patched_forward(lora: ExpertLoRA, experts: nn.Module, li: int):
+    def forward(hidden_states, top_k_index, top_k_weights):
+        final = torch.zeros_like(hidden_states)
+        with torch.no_grad():
+            mask = F.one_hot(top_k_index,
+                             num_classes=experts.num_experts + 1)
+            mask = mask.permute(2, 1, 0)
+            hit = torch.greater(mask.sum(dim=(-1, -2)), 0).nonzero()
+        scale = lora.scale
+        for ei in hit:
+            ei = int(ei[0])
+            if ei == experts.num_experts:
+                continue
+            top_k_pos, token_idx = torch.where(mask[ei])
+            current_state = hidden_states[token_idx]
+            a = lora.A_gu[li, ei].to(current_state)
+            b = lora.B_gu[li, ei].to(current_state)
+            gate_up = F.linear(current_state, experts.gate_up_proj[ei])
+            gate_up = gate_up + scale * ((current_state @ a.T) @ b.T)
+            gate, up = gate_up.chunk(2, dim=-1)
+            ch = experts.act_fn(gate) * up
+            ad = lora.A_d[li, ei].to(ch)
+            bd = lora.B_d[li, ei].to(ch)
+            current_hidden_states = F.linear(ch, experts.down_proj[ei])
+            current_hidden_states = current_hidden_states \
+                + scale * ((ch @ ad.T) @ bd.T)
+            current_hidden_states = (
+                current_hidden_states * top_k_weights[token_idx, top_k_pos,
+                                                      None])
+            final.index_add_(0, token_idx,
+                             current_hidden_states.to(final.dtype))
+        return final
+
+    return forward
+
+
+def save_coadapt(path, lora: ExpertLoRA, router, step: int) -> None:
+    """Write LoRA + observer tensors + metadata to one safetensors file."""
+    tensors: dict[str, torch.Tensor] = {}
+    for k, v in lora.state_dict().items():
+        tensors[f"lora.{k}"] = v.detach().to(torch.float32).cpu().contiguous()
+    for L, pack in enumerate(router.packs):
+        for k in OBS_KEYS:
+            target = pack
+            for part in k.split("."):
+                target = getattr(target, part)
+            tensors[f"obs.L{L}.{k}"] = target.detach().to(
+                torch.float32).cpu().contiguous()
+    meta = {"step": str(int(step)), "rank": str(lora.rank),
+            "alpha": str(lora.alpha)}
+    save_file(tensors, str(path), metadata=meta)
+
+
+def load_coadapt(path, lora: ExpertLoRA, router, layers) -> int:
+    """Load a :func:`save_coadapt` file into ``lora``/``router`` and attach.
+
+    Returns the training step the checkpoint came from.
+    """
+    with safe_open(str(path), framework="pt") as f:
+        meta = f.metadata() or {}
+    tensors = load_file(str(path))
+    lora.load_state_dict({k[len("lora."):]: v
+                          for k, v in tensors.items()
+                          if k.startswith("lora.")})
+    for L, pack in enumerate(router.packs):
+        for k in OBS_KEYS:
+            key = f"obs.L{L}.{k}"
+            if key not in tensors:
+                raise ValueError(f"{path} has no {key}; not a co-adapted "
+                                 "observer checkpoint")
+            target = pack
+            for part in k.split(".")[:-1]:
+                target = getattr(target, part)
+            getattr(target, k.split(".")[-1]).data.copy_(tensors[key])
+    lora.attach(layers)
+    return int(meta.get("step", 0))
+
+
+def cosine_scale(step: int, total: int, min_frac: float = 0.1) -> float:
+    """Multiplier on a base LR: 1.0 at step 0, ``min_frac`` at ``total``."""
+    frac = min(max(step, 0), total) / total
+    return min_frac + (1.0 - min_frac) * 0.5 * (1.0 + math.cos(math.pi * frac))
+
+
+def chunked_ce(logits: torch.Tensor, labels: torch.Tensor,
+               chunks: int = 4) -> tuple[torch.Tensor, int]:
+    """Next-token cross-entropy of a ``[B, T, V]`` logit grid in row chunks.
+
+    Same value as one full-reshape CE, but the vocab-sized fp32 slab is
+    materialized ``chunks`` times smaller at a time — the only way a 248k
+    vocab fits beside an offloaded 35B on a 24 GB card.
+    """
+    shift = logits[:, :-1, :]
+    lab = labels[:, 1:]
+    n = lab.numel()
+    if n == 0:
+        return torch.zeros((), device=shift.device), 0
+    flat_lab = lab.reshape(-1)
+    V = shift.shape[-1]
+    rows = shift.reshape(-1, V)
+    loss = torch.zeros((), device=shift.device)
+    bounds = [(i * n) // chunks for i in range(chunks + 1)]
+    for i in range(chunks):
+        lo, hi = bounds[i], bounds[i + 1]
+        if hi <= lo:
+            continue
+        ce = F.cross_entropy(rows[lo:hi], flat_lab[lo:hi])
+        loss = loss + ce * ((hi - lo) / n)
+    return loss, n

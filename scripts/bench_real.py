@@ -246,6 +246,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="skip this many corpus bytes: calibration scored the "
                         "prefix, so the eval slice must start past it")
     p.add_argument("--observers", default="checkpoints/observers.safetensors")
+    p.add_argument("--coadapt", default=None,
+                   help="co-adapted checkpoint (expert LoRA + observers) from "
+                        "train_coadapt.py; attached over --observers")
     p.add_argument("--load", choices=("auto", "bf16"), default="auto")
     p.add_argument("--offload-dir", default="offload/")
     p.add_argument("--gpu-budget", type=int, default=22, metavar="GiB")
@@ -292,6 +295,11 @@ def main(argv: list[str] | None = None) -> int:
               "an uncalibrated committee scores nothing — run calibrate first",
               file=sys.stderr)
         return 2
+    if args.coadapt and not Path(args.coadapt).exists():
+        print(f"ferd-bench-real: no co-adapted checkpoint at {args.coadapt}; "
+              "run train_coadapt.py first (the ladder must not silently score "
+              "uncor-adapted experts)", file=sys.stderr)
+        return 2
     tunings = None
     if arm != "stock_top8":
         tunings = load_tunings(args.observers)
@@ -311,6 +319,19 @@ def main(argv: list[str] | None = None) -> int:
     router = LuhmannRouter(cfg)
     router.eval()
     load_observers(args.observers, router)
+    if args.coadapt:
+        from safetensors import safe_open
+        from ferd_35b_a3b.lora import ExpertLoRA, load_coadapt
+        with safe_open(args.coadapt, framework="pt") as f:
+            meta = f.metadata() or {}
+        lora = ExpertLoRA(cfg, rank=int(meta.get("rank", 4)),
+                          alpha=float(meta.get("alpha", 8.0)))
+        if torch.cuda.is_available():
+            lora.to("cuda")
+        step = load_coadapt(args.coadapt, lora, router,
+                            _decoder_layers(model))
+        print(f"ferd-bench-real: attached co-adapted checkpoint "
+              f"(step {step}) from {args.coadapt}", file=sys.stderr)
 
     text = Path(args.corpus_file).read_text(encoding="utf-8")
     raw = text.encode("utf-8")[args.offset_bytes:].decode("utf-8", "ignore")

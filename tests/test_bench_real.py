@@ -220,6 +220,26 @@ def test_main_stock_arm_needs_no_tunings(monkeypatch, tmp_path):
     assert called == [True]
 
 
+def test_main_refuses_missing_coadapt_checkpoint(monkeypatch, tmp_path):
+    monkeypatch.setenv("FERD_ARM", "luhmann_v4_committee40")
+    observers = tmp_path / "observers.safetensors"
+    (tmp_path / "calibration_tunings.json").write_text(
+        '{"tau_silence": 0.7, "vote_temperature": 2.0, '
+        '"stock_topk_entropy": 0.8, "tau_percentile": 15}', encoding="utf-8")
+    observers.write_bytes(b"")
+    corpus = tmp_path / "c.txt"
+    corpus.write_text("hello world. " * 50, encoding="utf-8")
+
+    def boom(*a, **k):
+        raise AssertionError("model load must not run before the coadapt check")
+
+    monkeypatch.setattr(br, "_load_model", boom)
+    rc = br.main(["--bench", "ppl", "--corpus-file", str(corpus),
+                  "--observers", str(observers),
+                  "--coadapt", str(tmp_path / "missing.safetensors")])
+    assert rc == 2
+
+
 def test_ppl_bench_name_roundtrip(tiny_cfg):
     import run_eval_arm as ev
     assert "ppl" in ev.BENCH_ARMS
