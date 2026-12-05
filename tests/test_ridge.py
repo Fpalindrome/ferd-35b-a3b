@@ -2,7 +2,7 @@ import json, math, os, subprocess, sys, torch, pytest
 from pathlib import Path
 from types import SimpleNamespace
 from ferd_35b_a3b.config import FerdConfig
-from ferd_35b_a3b.luhmann import LuhmannRouter
+from ferd_35b_a3b.luhmann import LuhmannRouter, _standardize_d
 from ferd_35b_a3b.ridge import (
     ridge_solve, collect_pairs, calibrate, save_observers, load_observers,
 )
@@ -36,10 +36,13 @@ def test_collect_pairs_shapes_and_persistence(tiny_cfg, tmp_path):
         assert (tmp_path / f"layer_{L}.safetensors").exists()
 
 def test_calibrate_overwrites_poles_and_reports(tiny_cfg, tmp_path):
+    # Y_pos is a probability distribution (what collect_pairs caches), so the
+    # poles are fit to *centered log-probs*: router-logit scale, not [0,1] mass.
     router = LuhmannRouter(tiny_cfg); router.eval()
     torch.manual_seed(2)
     A_true = torch.randn(tiny_cfg.hidden_size, tiny_cfg.num_experts)
-    pairs = {L: (X := torch.randn(64, tiny_cfg.hidden_size), X @ A_true, 1 - X @ A_true)
+    pairs = {L: (X := torch.randn(64, tiny_cfg.hidden_size),
+                 torch.softmax(0.5 * (X @ A_true), dim=-1), None)
              for L in range(tiny_cfg.num_hidden_layers)}
     before = router.packs[0].a_pos.clone()
     # lam=1e-3 (not the CLI default 1.0): the ruling's penalty is relative to
@@ -48,7 +51,9 @@ def test_calibrate_overwrites_poles_and_reports(tiny_cfg, tmp_path):
     report = calibrate(router, pairs, lam=1e-3, out_dir=str(tmp_path))
     assert not torch.equal(router.packs[0].a_pos, before)
     X, Yp, _ = pairs[0]
-    assert torch.allclose(X @ router.packs[0].a_pos.T, Yp, atol=0.2)
+    lp = torch.log(Yp.clamp_min(torch.finfo(torch.float32).tiny))
+    Yt = lp - lp.mean(dim=-1, keepdim=True)
+    assert torch.allclose(X @ router.packs[0].a_pos.T, Yt, atol=0.2)
     assert report["total_tokens"] == 64 * tiny_cfg.num_hidden_layers
     save_observers(router, str(tmp_path))
     from safetensors.torch import load_file
@@ -72,13 +77,16 @@ def test_calibrate_writes_report_json_with_residuals(tiny_cfg, tmp_path):
     router = LuhmannRouter(tiny_cfg); router.eval()
     torch.manual_seed(3)
     A_true = torch.randn(tiny_cfg.hidden_size, tiny_cfg.num_experts)
-    pairs = {L: (X := torch.randn(32, tiny_cfg.hidden_size), X @ A_true, 1 - X @ A_true)
+    pairs = {L: (X := torch.randn(32, tiny_cfg.hidden_size),
+                 torch.softmax(0.3 * (X @ A_true), dim=-1), None)
              for L in range(tiny_cfg.num_hidden_layers)}
     report = calibrate(router, pairs, lam=0.1, out_dir=str(tmp_path), competence_alpha=0.75)
-    for L, entry in report["layers"].items():
+    for entry in report["layers"].values():
         assert entry["n_tokens"] == 32 and entry["lam"] == 0.1
-        assert 0.0 <= entry["residual_pos"] < 0.5               # noiseless linear target
-        assert 0.0 <= entry["residual_neg"] < 0.5              # carries an unmarkable constant
+        # centered-logit targets are smooth in X: a lam=0.1 ridge fits them to
+        # well under their own scale; the neg target keeps its masked zero band.
+        assert 0.0 <= entry["residual_pos"] < 1.0
+        assert 0.0 <= entry["residual_neg"] < 1.0
     assert report["wall_seconds"] >= 0.0 and report["competence_alpha"] == 0.75
     save_observers(router, str(tmp_path))
     on_disk = json.loads((tmp_path / "calibration_report.json").read_text())
@@ -87,20 +95,22 @@ def test_calibrate_writes_report_json_with_residuals(tiny_cfg, tmp_path):
     assert st.shape == (tiny_cfg.num_hidden_layers, tiny_cfg.num_experts, tiny_cfg.rank_identity)
 
 
-def test_calibrate_refinement_noop_when_senate_inactive(tiny_cfg, tmp_path):
-    # 4-layer config is single-band: the senate guard makes refinement a no-op
-    # (no NaN loss, no crash) even with steps requested, in eval mode too.
+def test_calibrate_refinement_runs_without_senate(tiny_cfg, tmp_path):
+    # 4-layer config is single-band: the senate term is vacuous, but refinement
+    # still aligns d with the stock logit targets (clarity term alone), stays
+    # finite, and restores prior mode.
     router = LuhmannRouter(tiny_cfg); router.train()
     for L in range(tiny_cfg.num_hidden_layers):
         router.forward_layer(L, torch.randn(1, 2, tiny_cfg.hidden_size))
     a_before = router.packs[0].a_pos.detach().clone()
     pairs = {L: (torch.randn(16, tiny_cfg.hidden_size),
-                 torch.rand(16, tiny_cfg.num_experts),
-                 torch.rand(16, tiny_cfg.num_experts))
+                 torch.softmax(torch.randn(16, tiny_cfg.num_experts), dim=-1), None)
              for L in range(tiny_cfg.num_hidden_layers)}
     report = calibrate(router, pairs, lam=1.0, out_dir=str(tmp_path),
                        senate_refine_steps=3)
+    assert report["senate_refine"]["steps_run"] == 3
     assert torch.isfinite(router.packs[0].a_pos).all()
+    assert not torch.equal(a_before, router.packs[0].a_pos)
     assert report["total_tokens"] == 16 * tiny_cfg.num_hidden_layers
     assert router.training  # prior mode restored
 
@@ -278,20 +288,21 @@ def test_calibrate_senate_refinement_actually_refines(tmp_path):
     assert not refined.training                     # prior mode restored
 
 
-def test_calibrate_refinement_breaks_when_senate_declines(tmp_path, tiny_cfg):
-    """Single-band (4-layer) config: reps exist but the cross-band mask is empty,
-    so the pass is a reported no-op rather than an error or a NaN."""
+def test_calibrate_refinement_reports_loss_when_senate_declines(tmp_path, tiny_cfg):
+    """Single-band (4-layer) config: the cross-band mask is empty, so only the
+    clarity term drives refinement — it still runs the requested steps and
+    reports a finite loss."""
     torch.manual_seed(0)
     router = LuhmannRouter(tiny_cfg); router.eval()
     pairs = {L: (torch.randn(24, tiny_cfg.hidden_size),
-                 torch.rand(24, tiny_cfg.num_experts),
-                 torch.rand(24, tiny_cfg.num_experts))
+                 torch.softmax(torch.randn(24, tiny_cfg.num_experts), dim=-1), None)
              for L in range(tiny_cfg.num_hidden_layers)}
     report = calibrate(router, pairs, lam=1.0, out_dir=str(tmp_path),
                        senate_refine_steps=2)
     assert report["senate_refine"]["steps_requested"] == 2
-    assert report["senate_refine"]["steps_run"] == 0
-    assert report["senate_refine"]["loss_start"] is None
+    assert report["senate_refine"]["steps_run"] == 2
+    assert report["senate_refine"]["loss_start"] is not None
+    assert math.isfinite(report["senate_refine"]["loss_start"])
     assert torch.isfinite(router.packs[0].a_pos).all()
 
 
@@ -302,7 +313,10 @@ def test_calibrate_clamps_refine_steps_instead_of_raising(tmp_path):
     report = calibrate(router, _shared_pairs(cfg), lam=1.0, out_dir=str(tmp_path),
                        senate_refine_steps=9)
     assert report["senate_refine"]["steps_requested"] == 9
-    assert report["senate_refine"]["steps_run"] == 3      # clamped to the 0..3 window
+    assert report["senate_refine"]["steps_run"] == 9     # 9 < the 0..200 window
+
+    import ferd_35b_a3b.ridge as ridge_mod
+    assert ridge_mod._MAX_SENATE_REFINE_STEPS == 200
 
     torch.manual_seed(0)
     router = LuhmannRouter(cfg); router.eval()
@@ -439,3 +453,119 @@ def test_cli_tokenizer_trust_remote_code_flag(monkeypatch):
     cli._load_model(cli.parse_args(["--model", "M", "--corpus-file", "c.txt",
                                     "--trust-remote-code"]))
     assert seen["tok_kwargs"]["trust_remote_code"] is True
+
+
+# --- logit-scale targets + calibration tunings (post-ladder remediation)
+
+
+def _prob_pairs(cfg, n=48, seed=7):
+    torch.manual_seed(seed)
+    X = torch.randn(n, cfg.hidden_size)
+    Yp = torch.softmax(torch.randn(n, cfg.num_experts), dim=-1)
+    return {L: (X, Yp, 1.0 - Yp) for L in range(cfg.num_hidden_layers)}
+
+
+def test_calibrate_fits_centered_logit_targets(tiny_cfg, tmp_path, monkeypatch):
+    import ferd_35b_a3b.ridge as ridge_mod
+
+    router = LuhmannRouter(tiny_cfg); router.eval()
+    pairs = _prob_pairs(tiny_cfg)
+    captured = []
+    orig = ridge_mod.ridge_solve
+
+    def spy(X, Y, lam):
+        captured.append(Y.clone())
+        return orig(X, Y, lam)
+
+    monkeypatch.setattr(ridge_mod, "ridge_solve", spy)
+    calibrate(router, pairs, lam=1e-3, out_dir=str(tmp_path))
+
+    _, Yp, _ = pairs[0]
+    lp = torch.log(Yp.clamp_min(torch.finfo(torch.float32).tiny))
+    expected_pos = lp - lp.mean(dim=-1, keepdim=True)
+    sel = torch.zeros_like(Yp, dtype=torch.bool)
+    sel.scatter_(-1, Yp.topk(tiny_cfg.top_k, dim=-1).indices, True)
+    expected_neg = expected_pos.masked_fill(sel, 0.0)
+    assert len(captured) == 2 * tiny_cfg.num_hidden_layers
+    for i in range(0, len(captured), 2):
+        assert torch.allclose(captured[i], expected_pos, atol=1e-5)
+        assert torch.allclose(captured[i + 1], expected_neg, atol=1e-5)
+
+
+def test_calibrate_writes_tunings_json(tiny_cfg, tmp_path):
+    router = LuhmannRouter(tiny_cfg); router.eval()
+    pairs = _prob_pairs(tiny_cfg, n=64)
+    report = calibrate(router, pairs, lam=1e-3, out_dir=str(tmp_path))
+    tun = json.loads((tmp_path / "calibration_tunings.json").read_text())
+    assert tun["tau_percentile"] == 15
+    assert tun["tau_silence"] > 0.0 and tun["vote_temperature"] > 0.0
+    assert 0.0 < tun["stock_topk_entropy"] < 1.0
+    assert report["tunings"]["tau_silence"] == pytest.approx(tun["tau_silence"])
+
+    # tau_silence is the 15th percentile of per-token max(d_norm): roughly 15%
+    # of calibration tokens must fall below it, per the fitted clarity.
+    X = pairs[0][0]
+    fracs = []
+    with torch.no_grad():
+        for L in range(tiny_cfg.num_hidden_layers):
+            mx = _standardize_d(router.packs[L].clarity(X.unsqueeze(0)))[0].amax(-1)
+            fracs.append(float((mx < tun["tau_silence"]).float().mean()))
+    assert 0.05 < sum(fracs) / len(fracs) < 0.35
+
+
+def test_vote_temperature_matches_stock_topk_sharpness(tiny_cfg, tmp_path):
+    router = LuhmannRouter(tiny_cfg); router.eval()
+    pairs = _prob_pairs(tiny_cfg, n=64)
+    calibrate(router, pairs, lam=1e-3, out_dir=str(tmp_path))
+    tun = json.loads((tmp_path / "calibration_tunings.json").read_text())
+    tiny_cfg.vote_temperature = tun["vote_temperature"]
+
+    X = pairs[0][0]
+    K = min(tiny_cfg.local_candidates, tiny_cfg.num_experts)
+    ents = []
+    with torch.no_grad():
+        for L in range(tiny_cfg.num_hidden_layers):
+            pack = router.packs[L]
+            s = pack.stage_a_scores(_standardize_d(pack.clarity(X.unsqueeze(0))))
+            cand = s.topk(K, dim=-1).indices
+            res = pack.elect(s.gather(-1, cand), cand, lam_r=0.0, target_mass=1.0)
+            ents.append(float(res.entropy.mean()))
+    assert abs(sum(ents) / len(ents) - tun["stock_topk_entropy"]) < 0.2
+
+
+def test_calibrate_cli_solve_only_refits_cached_pairs(tmp_path):
+    import calibrate as calibrate_cli
+
+    pairs_dir = tmp_path / "pairs"; pairs_dir.mkdir()
+    torch.manual_seed(6)
+    H, E, N = 16, 8, 24
+    X = torch.randn(N, H)
+    Yp = torch.softmax(torch.randn(N, E), dim=-1)
+    for L in range(2):
+        save_file({"X": X, "Y_pos": Yp, "Y_neg": 1.0 - Yp},
+                  pairs_dir / f"layer_{L}.safetensors")
+    out = tmp_path / "out"
+    rc = calibrate_cli.main(["--solve-only", "--pairs-dir", str(pairs_dir),
+                             "--out-dir", str(out)])
+    assert rc == 0
+    assert (out / "observers.safetensors").exists()
+    tun = json.loads((out / "calibration_tunings.json").read_text())
+    assert tun["tau_silence"] > 0.0 and tun["vote_temperature"] > 0.0
+    sd = load_file(out / "observers.safetensors")
+    assert "L1.a_pos" in sd and sd["L0.a_pos"].shape == (E, H)
+    report = json.loads((out / "calibration_report.json").read_text())
+    assert report["total_tokens"] == 2 * N and "tunings" in report
+
+
+def test_calibrate_cli_solve_only_refuses_incomplete_pairs(tmp_path, capsys):
+    import calibrate as calibrate_cli
+
+    pairs_dir = tmp_path / "pairs"; pairs_dir.mkdir()
+    save_file({"X": torch.randn(8, 8), "Y_pos": torch.softmax(torch.randn(8, 4), -1),
+               "Y_neg": torch.rand(8, 4)}, pairs_dir / "layer_0.safetensors")
+    save_file({"X": torch.randn(8, 8), "Y_pos": torch.softmax(torch.randn(8, 4), -1),
+               "Y_neg": torch.rand(8, 4)}, pairs_dir / "layer_2.safetensors")
+    rc = calibrate_cli.main(["--solve-only", "--pairs-dir", str(pairs_dir),
+                             "--out-dir", str(tmp_path / "out")])
+    assert rc == 2
+    assert "Traceback" not in capsys.readouterr().err

@@ -10,7 +10,8 @@ def test_defaults_match_locked_qwen4_values():
                      qsa_index_heads=4, qsa_budget_blocks=512, ple_embed_dim=2048,
                      ngram_vocab_size_base=10_000_000, dtype="bfloat16",
                      local_candidates=40, resonance_threshold=0.0, fatigue_chunk=1024,
-                     irritation_coupling=True, stock_router=False).items():
+                     irritation_coupling=True, stock_router=False,
+                     eta_affinity=0.15, vote_temperature=1.0).items():
         assert getattr(c, k) == v
 
 def test_layer_pattern_is_3to1_and_bands():

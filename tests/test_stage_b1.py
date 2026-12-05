@@ -74,3 +74,21 @@ def test_stock_router_matches_native_topk(tiny_cfg):
     assert torch.allclose(route.weights, w_ref, atol=1e-7)
     assert torch.equal(router.packs[0].ema_win, torch.zeros(tiny_cfg.num_experts))
     assert torch.equal(router.packs[0].rel_mem, router.packs[0].rel_mem_base)
+
+def test_vote_temperature_controls_selected_sharpness(tiny_cfg):
+    # cfg.vote_temperature divides the candidate scores before the softmax:
+    # a large T flattens the committee toward uniform 1/k, a small T sharpens
+    # it onto the top-scored candidate. Weights still sum to target_mass.
+    pack = LuhmannObserverPack(tiny_cfg)
+    K = tiny_cfg.local_candidates
+    cand = torch.arange(K).view(1, 1, K).expand(1, 1, K)
+    scores = torch.zeros(1, 1, K); scores[..., 0] = 4.0
+    tiny_cfg.vote_temperature = 1e4
+    flat = pack.elect(scores, cand, lam_r=0.0, target_mass=1.0)
+    assert torch.allclose(flat.weights,
+                          torch.full_like(flat.weights, 1.0 / tiny_cfg.top_k),
+                          atol=2e-3)
+    tiny_cfg.vote_temperature = 0.1
+    sharp = pack.elect(scores, cand, lam_r=0.0, target_mass=1.0)
+    assert float(sharp.weights[..., 0]) > 0.9
+    assert torch.allclose(sharp.weights.sum(-1), torch.ones(1, 1), atol=1e-6)

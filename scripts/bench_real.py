@@ -255,6 +255,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def load_tunings(observers_path: str) -> dict | None:
+    """``calibration_tunings.json`` stored next to the observer file, if any.
+
+    Calibration writes the gate/vote scalars beside ``observers.safetensors``;
+    an observer pack without them predates the logit-scale fit and must not be
+    benched at the config's raw-scale defaults.
+    """
+    p = Path(observers_path).parent / "calibration_tunings.json"
+    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
+
+
+def apply_tunings(cfg, arm: str, tunings: dict) -> None:
+    """Put the calibrated scalars on the config.
+
+    ``vote_temperature`` matches committee sharpness to the stock router for
+    every Luhmann arm; ``tau_silence`` overrides the ``silent_gate`` arm's
+    hardcoded dry-run fallback — it is a percentile of standardized clarity,
+    not a raw-clarity constant.
+    """
+    cfg.vote_temperature = float(tunings["vote_temperature"])
+    if arm == "luhmann_v4_silent_gate":
+        cfg.resonance_threshold = float(tunings["tau_silence"])
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     arm = os.environ.get("FERD_ARM")
@@ -268,9 +292,21 @@ def main(argv: list[str] | None = None) -> int:
               "an uncalibrated committee scores nothing — run calibrate first",
               file=sys.stderr)
         return 2
+    tunings = None
+    if arm != "stock_top8":
+        tunings = load_tunings(args.observers)
+        if tunings is None:
+            print(f"ferd-bench-real: no calibration_tunings.json next to "
+                  f"{args.observers}: the {arm} arm votes at observer scale and "
+                  "needs the calibrated tau_silence/vote_temperature — rerun "
+                  "calibrate (or its --solve-only refit) to produce it",
+                  file=sys.stderr)
+            return 2
 
     cfg = FerdConfig.from_pretrained(args.model)
     ev._apply_overrides(cfg, ev.ARMS[arm])
+    if tunings is not None:
+        apply_tunings(cfg, arm, tunings)
     tokenizer, model = _load_model(args)
     router = LuhmannRouter(cfg)
     router.eval()

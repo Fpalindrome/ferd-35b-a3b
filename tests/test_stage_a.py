@@ -63,3 +63,27 @@ def test_ema_win_streaming_update(tiny_cfg):
     assert pack.ema_win[0].item() == pytest.approx(1.0)
     pack.update_ema_win(idx)
     assert pack.ema_win[0].item() == pytest.approx(1.5)
+
+
+def test_stage_a_scores_are_scale_invariant_in_clarity(tiny_cfg):
+    # d is standardized per token before the priors land, so multiplying the
+    # whole clarity field by a constant must not move the scores.
+    tiny_cfg.eta_affinity = 0.0; tiny_cfg.lam_pop = 0.0; tiny_cfg.alpha_f = 0.0
+    pack = LuhmannObserverPack(tiny_cfg)
+    torch.manual_seed(0)
+    d = torch.randn(1, 5, tiny_cfg.num_experts) * 100.0
+    s1 = pack.stage_a_scores(d)
+    s2 = pack.stage_a_scores(d * 7.0)
+    assert torch.allclose(s1, s2, atol=1e-4)
+
+
+def test_stage_a_affinity_reads_standardized_clarity(tiny_cfg):
+    # The alliance affinity term consumes softmax(d) — with d standardized the
+    # softmax spread is scale-free, so a 100x clarity rescale changes nothing.
+    tiny_cfg.lam_pop = 0.0; tiny_cfg.alpha_f = 0.0; tiny_cfg.eta_affinity = 1.0
+    pack = LuhmannObserverPack(tiny_cfg)
+    torch.manual_seed(1)
+    d = torch.randn(1, 4, tiny_cfg.num_experts) * 100.0
+    s1 = pack.stage_a_scores(d)
+    s2 = pack.stage_a_scores(d * 100.0)
+    assert torch.allclose(s1, s2, atol=1e-4)

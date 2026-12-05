@@ -167,6 +167,59 @@ def test_main_refuses_without_ferd_arm(monkeypatch, tmp_path):
     assert rc == 2
 
 
+def test_apply_tunings_sets_vote_temperature_and_silent_threshold(tiny_cfg):
+    cfg = tiny_cfg
+    tun = {"tau_silence": 0.75, "vote_temperature": 2.5,
+           "stock_topk_entropy": 0.8, "tau_percentile": 15}
+    br.apply_tunings(cfg, "luhmann_v4_committee40", tun)
+    assert cfg.vote_temperature == pytest.approx(2.5)
+    assert cfg.resonance_threshold == 0.0          # untouched for non-silent arms
+    cfg.resonance_threshold = 0.05                 # the ARMS dry-run fallback
+    br.apply_tunings(cfg, "luhmann_v4_silent_gate", tun)
+    assert cfg.resonance_threshold == pytest.approx(0.75)   # calibrated tau wins
+
+
+def test_main_refuses_luhmann_arm_without_tunings(monkeypatch, tmp_path):
+    # A fitted-but-untuned observer pack routes at the wrong scale; the bench
+    # must refuse before loading the 105 GiB checkpoint, not run a doomed arm.
+    monkeypatch.setenv("FERD_ARM", "luhmann_v4_committee40")
+    observers = tmp_path / "observers.safetensors"
+    observers.write_bytes(b"")
+    corpus = tmp_path / "c.txt"
+    corpus.write_text("hello world. " * 50, encoding="utf-8")
+
+    def boom(*a, **k):
+        raise AssertionError("model load must not run before the tunings check")
+
+    monkeypatch.setattr(br, "_load_model", boom)
+    rc = br.main(["--bench", "ppl", "--corpus-file", str(corpus),
+                  "--observers", str(observers)])
+    assert rc == 2
+
+
+def test_main_stock_arm_needs_no_tunings(monkeypatch, tmp_path):
+    monkeypatch.setenv("FERD_ARM", "stock_top8")
+    observers = tmp_path / "observers.safetensors"
+    observers.write_bytes(b"")
+    corpus = tmp_path / "c.txt"
+    corpus.write_text("hello world. " * 50, encoding="utf-8")
+    real = br.FerdConfig
+    monkeypatch.setattr(br, "FerdConfig",
+                        type("Stub", (), {"from_pretrained":
+                                          staticmethod(lambda mid: real())}))
+    called = []
+
+    def boom(*a, **k):
+        called.append(True)
+        raise RuntimeError("reached model load")
+
+    monkeypatch.setattr(br, "_load_model", boom)
+    with pytest.raises(RuntimeError, match="reached model load"):
+        br.main(["--bench", "ppl", "--corpus-file", str(corpus),
+                 "--observers", str(observers)])
+    assert called == [True]
+
+
 def test_ppl_bench_name_roundtrip(tiny_cfg):
     import run_eval_arm as ev
     assert "ppl" in ev.BENCH_ARMS

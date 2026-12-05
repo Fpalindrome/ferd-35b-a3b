@@ -63,6 +63,7 @@ class FerdConfig:
     observer_dim: int = 64
     beta_neg: float = 0.5
     resonance_threshold: float = 0.0
+    vote_temperature: float = 1.0
     local_candidates: int = 40
     alpha_f: float = 0.1
     gamma_tok: float = 0.99
@@ -74,7 +75,7 @@ class FerdConfig:
     eta_rel: float = 0.01
     lam_pop: float = 0.25
     ema_win_decay: float = 0.99
-    eta_affinity: float = 0.05
+    eta_affinity: float = 0.15
     senate_margin: float = 0.2
     senate_loss_coef: float = 0.01
 

@@ -7,9 +7,12 @@ is pushed through the model and, per MoE layer, we cache pairs
 the distinction ``Y`` (the stock router's competence distribution when known,
 otherwise the pack's own ``softmax(clarity)``) and its *unmarked* complement
 ``1 − Y`` — Luhmann's form as a supervised target. Both poles then fall out of
-one ridge solve each: ``a_pos`` is fit to reproduce the marked side from the
-hidden state, ``a_neg`` the unmarked side, so a fresh observer already draws
-the distinction the stock router was drawing before any RL rolls in.
+one ridge solve each — against **centered log-probs** of the marked side, i.e.
+at router-logit scale: fitting the flat [0,1] probabilities directly leaves
+clarity riding at ~1e-5, under every downstream threshold. ``a_pos`` is fit to
+the centered logits, ``a_neg`` to the same tensor with the stock top-``k``
+slots zeroed, so a fresh observer already draws the distinction the stock
+router was drawing before any RL rolls in.
 
 Everything here is float32: the ridge normal equations are ill-conditioned
 enough that bf16 would lose the solution.
@@ -26,7 +29,7 @@ import torch
 from torch import Tensor
 from safetensors.torch import load_file, save_file
 
-from .luhmann import LuhmannRouter
+from .luhmann import LuhmannRouter, _norm_entropy, _standardize_d
 
 __all__ = ["ridge_solve", "collect_pairs", "calibrate", "save_observers", "load_observers"]
 
@@ -160,55 +163,153 @@ def collect_pairs(
     return pairs
 
 
-#: The senate polish pass is a short refinement of the closed-form fit, not a
-#: training run; requests outside ``0.._MAX_SENATE_REFINE_STEPS`` are clamped.
-_MAX_SENATE_REFINE_STEPS = 3
+#: The clarity/senate polish pass is a short refinement of the closed-form fit,
+#: not a training run; requests outside ``0.._MAX_SENATE_REFINE_STEPS`` are
+#: clamped. The cap is generous because each step costs a ``_REFINE_TOKENS``-wide
+#: forward per layer, and aligning the clarity field takes a few hundred.
+_MAX_SENATE_REFINE_STEPS = 200
 
-#: Tokens per layer per refinement step: the senate needs every layer's rep, not
-#: a full calibration batch, so the polish costs a fraction of the fit.
+#: Tokens per layer per refinement step: the polish needs every layer's rep, not
+#: a full calibration batch, so it costs a fraction of the fit.
 _REFINE_TOKENS = 64
+
+
+def _logit_targets(Yp: Tensor, top_k: int) -> tuple[Tensor, Tensor]:
+    """Router-logit targets from cached stock probabilities ``Yp [N, E]``.
+
+    The pair cache stores post-softmax probabilities, whose spread is far
+    flatter than the logits that produced them. ``log(Yp)`` recovers the
+    logits up to a per-row constant, and centering removes that constant, so
+    the poles are fit at logit scale. The negative target is the centered
+    tensor with the stock top-``k`` marked slots zeroed: ``a_neg`` is fit to
+    the *unmarked* logits only, and the zero band is what ``beta_neg``
+    subsequently discounts.
+    """
+    tiny = torch.finfo(torch.float32).tiny
+    lp = torch.log(Yp.clamp_min(tiny))
+    Yt_pos = lp - lp.mean(dim=-1, keepdim=True)
+    sel = torch.zeros_like(Yp, dtype=torch.bool)
+    sel.scatter_(-1, Yp.topk(min(top_k, Yp.shape[-1]), dim=-1).indices, True)
+    return Yt_pos, Yt_pos.masked_fill(sel, 0.0)
+
+
+def _calibrate_tunings(
+    router: LuhmannRouter,
+    pairs: dict[int, tuple[Tensor, Tensor, Tensor]],
+    percentile: int = 15,
+) -> dict:
+    """Gate and vote scalars read off the fitted router, not the config.
+
+    * ``tau_silence`` — the ``percentile``-th percentile of ``max_e dn_e``
+      pooled over every calibration token and layer (``dn`` the standardized
+      clarity): roughly that share of tokens falls silent in the
+      ``silent_gate`` arm.
+    * ``stock_topk_entropy`` — mean normalized entropy of the stock router's
+      renormalized top-``k`` distribution: the committee sharpness to match.
+    * ``vote_temperature`` — the divisor on candidate scores whose renormalized
+      top-``k`` entropy equals ``stock_topk_entropy``. Entropy is monotone in
+      the temperature, so a log-space bisection lands on it; the proxy softmax
+      seats exactly the experts the greedy election seats at ``lam_r = 0``.
+    """
+    cfg = router.cfg
+    k = min(cfg.top_k, cfg.num_experts)
+    n_cand = min(cfg.local_candidates, cfg.num_experts)
+    with torch.no_grad():
+        dn_maxes: list[Tensor] = []
+        h_stock: list[Tensor] = []
+        cand_scores: list[Tensor] = []
+        for L in sorted(pairs):
+            X = pairs[L][0].to(torch.float32)
+            Yp = pairs[L][1].to(torch.float32)
+            pack = router.packs[L]
+            dn = _standardize_d(pack.clarity(X.unsqueeze(0)))[0]       # [N, E]
+            dn_maxes.append(dn.amax(dim=-1))
+            top = Yp.topk(k, dim=-1).values
+            h_stock.append(_norm_entropy(top / top.sum(dim=-1, keepdim=True)))
+            s = pack.stage_a_scores(dn.unsqueeze(0))[0]                # [N, E]
+            cand = s.topk(n_cand, dim=-1).indices
+            cand_scores.append(s.gather(-1, cand))
+        h_target = torch.cat(h_stock).mean()
+        cs = torch.cat(cand_scores)                                    # [M, K]
+        tau_silence = float(torch.quantile(torch.cat(dn_maxes), percentile / 100.0))
+
+        def mean_entropy(T: float) -> float:
+            p = torch.softmax(cs / T, dim=-1)
+            tv = p.topk(k, dim=-1).values
+            return float(_norm_entropy(tv / tv.sum(dim=-1, keepdim=True)).mean())
+
+        lo, hi = 0.02, 64.0
+        if mean_entropy(lo) >= h_target:
+            T = lo
+        elif mean_entropy(hi) <= h_target:
+            T = hi
+        else:
+            for _ in range(24):                        # bisection, log scale
+                mid = (lo * hi) ** 0.5
+                if mean_entropy(mid) < h_target:
+                    lo = mid
+                else:
+                    hi = mid
+            T = (lo * hi) ** 0.5
+    return {
+        "tau_silence": tau_silence,
+        "vote_temperature": float(T),
+        "stock_topk_entropy": float(h_target),
+        "tau_percentile": int(percentile),
+        "n_tokens": int(sum(int(p[0].shape[0]) for p in pairs.values())),
+    }
 
 
 def _senate_refine(
     router: LuhmannRouter,
-    pairs: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    pairs: dict[int, tuple[Tensor, Tensor, Tensor]],
     steps: int,
 ) -> dict:
-    """Polish the freshly fitted poles against the Stage B2 senate loss.
+    """Polish the fitted clarity field and the senate reps by SGD.
 
-    :meth:`LuhmannRouter.senate_loss` reads the reps captured by each layer's
-    *most recent* forward, and calibration never runs ``forward_layer`` — so a
-    bare loop would find no rep at step 1 (silent no-op), and a loop that re-used
-    one graph would backprop through a freed graph at step 2. Each step
-    therefore re-runs a grad-enabled ``forward_layer`` over ``_REFINE_TOKENS`` of
-    that layer's own cached calibration stream, then takes one SGD step. When the
-    senate declines (single-band config) the loss is ``None`` and the pass is a
-    reported no-op. Refinement requires Luhmann routing: under a ``stock_router``
-    config ``forward_layer`` raises ``ValueError`` before the senate is even
-    consulted, and calibration has no stock mode to decline into. The forward
-    advances the session memories (``rel_mem``, ``ema_win``) on the calibration
-    stream; ``rel_mem_base`` — the base alliance prior — is never written. The
-    router's prior train/eval mode is restored.
+    The closed-form poles reproduce the stock router along one linear
+    readout, but the clarity ``d`` the router votes on composes those poles
+    with the ``W_q``/``W_id``/``struct_e`` init, so the field lands
+    mis-scaled and mis-shaped. Each step re-runs a grad-enabled
+    ``forward_layer`` over ``_REFINE_TOKENS`` of that layer's own cached
+    calibration stream (the senate reads the reps those forwards just
+    captured — a bare loop finds no rep at step 1, and re-using one graph
+    backprops through a freed graph at step 2), adds a clarity MSE against the
+    layer's centered-logit target, and takes one joint SGD step over the
+    poles *and* the projections. The clarity term runs regardless of band
+    depth; the senate term only adds when the cross-band penalty is active
+    (single-band configs have none). Refinement requires Luhmann routing:
+    under a ``stock_router`` config ``forward_layer`` raises ``ValueError``
+    before anything is consulted. The forward advances the session memories
+    (``rel_mem``, ``ema_win``) on the calibration stream; ``rel_mem_base`` is
+    never written. The router's prior train/eval mode is restored.
     """
     record = {"steps_run": 0, "loss_start": None, "loss_end": None}
     streams = {L: pairs[L][0].to(torch.float32) for L in sorted(pairs)}
+    targets = {L: _logit_targets(pairs[L][1].to(torch.float32), router.cfg.top_k)[0]
+               for L in sorted(pairs)}
     prior_training = router.training
     router.train()
     try:
         opt = torch.optim.SGD(router.parameters(), lr=1e-3)
         for _ in range(steps):
+            total = None
             for L, X in streams.items():
-                router.forward_layer(L, X[:_REFINE_TOKENS].unsqueeze(0))
-            loss = router.senate_loss()
-            if loss is None:
-                break                               # senate declined: no-op
-            value = loss.detach().item()
+                x = X[:_REFINE_TOKENS].unsqueeze(0)
+                router.forward_layer(L, x)             # senate rep feed
+                d = router.packs[L].clarity(x)         # grad-carrying clarity
+                mse = (d[0] - targets[L][: x.shape[1]]).pow(2).mean()
+                total = mse if total is None else total + mse
+            senate = router.senate_loss()              # None when bands inactive
+            if senate is not None:
+                total = total + senate
+            value = total.detach().item()
             if record["loss_start"] is None:
                 record["loss_start"] = value
             record["loss_end"] = value
             record["steps_run"] += 1
             opt.zero_grad(set_to_none=True)
-            loss.backward()
+            total.backward()
             opt.step()
     finally:
         router.train(prior_training)
@@ -225,22 +326,28 @@ def calibrate(
 ) -> dict:
     """Fit both poles of every layer in closed form and report the residuals.
 
-    Per layer ``A = ridge_solve(X, Y_pos, lam)`` then ``pack.a_pos.data = Aᵀ``
-    (likewise ``a_neg`` against ``Y_neg``); the poles are the solution of a
-    least-squares problem, so this replaces the init outright rather than
-    nudging it. Optionally polishes the result with up to ``senate_refine_steps``
-    SGD steps on ``router.senate_loss()`` to fold cross-layer band specialization
-    into the fresh poles — the count is clamped into ``0..3`` rather than
-    rejected, and the pass is a no-op when the senate declines (single-band
-    config); :func:`_senate_refine` refreshes each layer's rep before every step,
-    which is what makes a second step possible at all. The router's prior mode is
-    restored. Residuals are relative: ``‖X A − Y‖ / ‖Y‖``.
+    Per layer the marked probabilities are turned into centered logit targets
+    (:func:`_logit_targets`), then ``A = ridge_solve(X, Yt_pos, lam)`` and
+    ``pack.a_pos.data = Aᵀ`` (likewise ``a_neg`` against the top-``k``-masked
+    target); the poles are the solution of a least-squares problem, so this
+    replaces the init outright rather than nudging it. Optionally polishes the
+    result with up to ``senate_refine_steps`` SGD steps on clarity MSE plus
+    ``router.senate_loss()`` to align the whole clarity field with the stock
+    routing — the count is clamped into ``0..200`` rather than rejected;
+    :func:`_senate_refine` refreshes each layer's rep before every step, which
+    is what makes a second step possible at all. The router's prior mode is
+    restored. Residuals are relative: ``‖X A − Yt‖ / ‖Yt‖``.
+
+    Afterwards the gate/vote scalars are read off the fitted router
+    (:func:`_calibrate_tunings`) and written to ``out_dir/calibration_tunings.json``
+    for the bench arms to apply.
 
     Returns (and stashes on ``router._calibration_report``, which
     :func:`save_observers` later persists) the report
     ``{"layers": {L: {"n_tokens", "lam", "residual_pos", "residual_neg"}},
     "total_tokens", "wall_seconds", "competence_alpha",
-    "senate_refine": {"steps_requested", "steps_run", "loss_start", "loss_end"}}``.
+    "senate_refine": {"steps_requested", "steps_run", "loss_start", "loss_end"},
+    "tunings": {...}}``.
     """
     requested = int(senate_refine_steps)
     steps = max(0, min(requested, _MAX_SENATE_REFINE_STEPS))
@@ -257,25 +364,30 @@ def calibrate(
         ),
     }
     tiny = torch.finfo(torch.float32).tiny
-    for L, (X, Yp, Yn) in sorted(pairs.items()):
+    for L, (X, Yp, _) in sorted(pairs.items()):
         X = X.to(torch.float32)
         Yp = Yp.to(torch.float32)
-        Yn = Yn.to(torch.float32)
-        A_pos = ridge_solve(X, Yp, lam)
-        A_neg = ridge_solve(X, Yn, lam)
+        Yt_pos, Yt_neg = _logit_targets(Yp, router.cfg.top_k)
+        A_pos = ridge_solve(X, Yt_pos, lam)
+        A_neg = ridge_solve(X, Yt_neg, lam)
         pack = router.packs[L]
         pack.a_pos.data = A_pos.T.contiguous()
         pack.a_neg.data = A_neg.T.contiguous()
         report["layers"][L] = {
             "n_tokens": int(X.shape[0]),
             "lam": float(lam),
-            "residual_pos": float((X @ A_pos - Yp).norm() / Yp.norm().clamp_min(tiny)),
-            "residual_neg": float((X @ A_neg - Yn).norm() / Yn.norm().clamp_min(tiny)),
+            "residual_pos": float((X @ A_pos - Yt_pos).norm() / Yt_pos.norm().clamp_min(tiny)),
+            "residual_neg": float((X @ A_neg - Yt_neg).norm() / Yt_neg.norm().clamp_min(tiny)),
         }
         report["total_tokens"] += int(X.shape[0])
 
     if steps:
         report["senate_refine"].update(_senate_refine(router, pairs, steps))
+
+    report["tunings"] = _calibrate_tunings(router, pairs)
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "calibration_tunings.json").write_text(json.dumps(report["tunings"], indent=2))
 
     report["wall_seconds"] = time.perf_counter() - t0
     router._calibration_report = report

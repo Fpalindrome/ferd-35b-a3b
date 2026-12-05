@@ -35,6 +35,7 @@ if _src not in sys.path:
 from ferd_35b_a3b.config import DEFAULT_MODEL_ID, FerdConfig
 from ferd_35b_a3b.luhmann import LuhmannRouter
 from ferd_35b_a3b.ridge import calibrate, collect_pairs, save_observers
+from safetensors.torch import load_file
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -54,7 +55,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--out-dir", default=".",
                    help="directory for observers.safetensors, struct_e.pt and the report")
     p.add_argument("--senate-refine-steps", type=int, default=0,
-                   help="optional 0..3 SGD steps on the senate loss after the closed-form fit")
+                   help="optional 0..200 SGD steps aligning the clarity field "
+                        "and senate reps after the closed-form fit")
+    p.add_argument("--solve-only", action="store_true",
+                   help="refit from the cached --pairs-dir without loading any "
+                        "model: token count and geometry come from the cache")
     p.add_argument("--corpus-file", default=None,
                    help="calibration corpus text file (real-model path, required there)")
     p.add_argument("--seq-len", type=int, default=512,
@@ -264,8 +269,53 @@ def _run_real(args: argparse.Namespace) -> int:
     return _finish(router, pairs, args)
 
 
+def _run_solve_only(args: argparse.Namespace) -> int:
+    """Refit observers from a cached pair stream: solve, polish, save — no model.
+
+    Geometry (layers, hidden size, experts) is inferred from the cache itself,
+    so a ``--pairs-dir`` written by an earlier collect stage is a complete
+    input. CUDA is used when present; the polish pass is the slow half.
+    """
+    pairs_dir = Path(args.pairs_dir)
+    files: dict[int, Path] = {}
+    for p in pairs_dir.glob("layer_*.safetensors"):
+        try:
+            files[int(p.stem.split("_")[1])] = p
+        except (IndexError, ValueError):
+            continue
+    if not files:
+        print(f"ferd-calibrate: no layer_<n>.safetensors cache under {pairs_dir}",
+              file=sys.stderr)
+        return 2
+    ids = sorted(files)
+    if ids != list(range(len(ids))):
+        print(f"ferd-calibrate: solve-only needs layers 0..{len(ids) - 1} "
+              f"contiguous under {pairs_dir}; found {ids[:3]} … {ids[-1:]} "
+              f"({len(ids)} files)", file=sys.stderr)
+        return 2
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    pairs: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+    for L in ids:
+        sd = load_file(files[L])
+        pairs[L] = (sd["X"].float().to(dev), sd["Y_pos"].float().to(dev),
+                    sd["Y_neg"].float().to(dev))
+    X0, Yp0 = pairs[ids[0]][0], pairs[ids[0]][1]
+    cfg = FerdConfig(num_hidden_layers=len(ids), hidden_size=int(X0.shape[1]),
+                     num_experts=int(Yp0.shape[1]))
+    torch.manual_seed(args.seed)
+    router = LuhmannRouter(cfg).to(dev)
+    report = calibrate(router, pairs, lam=args.lam, out_dir=args.out_dir,
+                       senate_refine_steps=args.senate_refine_steps,
+                       competence_alpha=args.competence_alpha)
+    save_observers(router, args.out_dir)
+    print(json.dumps(report, indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.solve_only:
+        return _run_solve_only(args)
     if not 2048 <= args.calib_tokens <= 4096:
         warnings.warn(
             f"--calib-tokens {args.calib_tokens} is outside the validated "

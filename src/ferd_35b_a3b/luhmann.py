@@ -106,6 +106,22 @@ def _norm_entropy(weights: torch.Tensor) -> torch.Tensor:
     return -(p * p.log()).sum(dim=-1) / math.log(k)
 
 
+def _standardize_d(d: torch.Tensor) -> torch.Tensor:
+    """Per-token z-score of clarity ``d [B, T, E]`` along the expert axis.
+
+    Raw clarity rides at whatever scale the fitted poles land on (mean ~2e-5
+    on the real calibration), which leaves the silence gate and the
+    softmax-driven affinity term meaningless. Centering and scaling each
+    token row puts ``max_e d_e`` on a comparable footing: ``tau`` becomes a
+    percentile of a standardized maximum, and ``softmax(d)`` gets real
+    spread. A row with no spread has nothing to distinguish and maps to
+    zeros (the ``+ 1e-6`` guard, negligible once rows are unit-variance).
+    """
+    mean = d.mean(dim=-1, keepdim=True)
+    std = d.std(dim=-1, keepdim=True)
+    return (d - mean) / (std + 1e-6)
+
+
 class LuhmannObserverPack(nn.Module):
     """Dual-pole distinction observer for one MoE layer.
 
@@ -192,11 +208,15 @@ class LuhmannObserverPack(nn.Module):
     ) -> torch.Tensor:
         """Stage A competence score ``s [B, T, E]`` for clarity ``d [B, T, E]``.
 
-        ``s = d - lam_pop * log1p(ema_win) + eta_affinity * softmax(d) @ rel_mem -
-        alpha_f * decayed_cumsum(history_mask, gamma_tok, fatigue_chunk)``.
-
-        Clarity alone answers "does this distinction fit this token"; competence
-        also has to ask what that distinction has already cost the system:
+        ``s = dn - lam_pop * log1p(ema_win) + eta_affinity * softmax(dn) @
+        rel_mem - alpha_f * decayed_cumsum(history_mask, gamma_tok,
+        fatigue_chunk)``, where ``dn = _standardize_d(d)`` is the clarity z-scored
+        per token. Standardizing first is what makes the gate, the affinity
+        softmax and the prior penalties commensurable: raw clarity can ride at
+        any scale the poles land on, and none of these terms should inherit that
+        scale. Clarity alone answers "does this distinction fit this token";
+        competence also has to ask what that distinction has already cost the
+        system:
 
         * ``- lam_pop * log1p(ema_win)`` — the popularity prior. An expert with a
           high streaming win rate is discounted, logarithmically so the penalty
@@ -217,6 +237,7 @@ class LuhmannObserverPack(nn.Module):
         matmul in the autograd graph) and the fatigue term only exists when
         ``history_mask`` is supplied.
         """
+        d = _standardize_d(d)
         s = d - self.cfg.lam_pop * torch.log1p(self.ema_win)
         if self.cfg.eta_affinity != 0.0:
             s = s + self.cfg.eta_affinity * (torch.softmax(d, dim=-1) @ self.rel_mem)
@@ -276,8 +297,12 @@ class LuhmannObserverPack(nn.Module):
           irritation ``I_L`` for the next layer's repulsion.
         """
         # Committee probs live on the candidate grid; scores may carry fewer
-        # leading dims, so broadcast them onto cand's shape.
-        probs = torch.softmax(scores, dim=-1).expand(cand.shape)
+        # leading dims, so broadcast them onto cand's shape. cfg.vote_temperature
+        # (calibrated to stock top-k sharpness) divides the scores first: at
+        # stage-A scales the raw softmax lands near uniform 1/K, seating eight
+        # near-tied experts at equal weight.
+        probs = torch.softmax(scores / self.cfg.vote_temperature,
+                              dim=-1).expand(cand.shape)
 
         # Peer election inside the shortlist. Every expert's marked pole goes to
         # observer space once (E × r), then only the r-wide rows are gathered at
@@ -589,7 +614,7 @@ class LuhmannRouter(nn.Module):
             return LayerRoute(top.indices, weights, skipped, _norm_entropy(weights))
 
         d = pack.clarity(x)
-        skipped = pack.resonance_skip(d)
+        skipped = pack.resonance_skip(_standardize_d(d))
         skips = int(skipped.sum())                       # the only device->host sync
         routed_n = skipped.numel() - skips
         self._silence_skips += skips
