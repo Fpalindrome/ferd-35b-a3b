@@ -52,10 +52,11 @@ process. VRAM probes are injected lambdas; `ExpertBank` refuses to call
 ## Quickstart
 
 ```bash
-# 1. Calibrate the dual poles (order of tens of seconds): one corpus pass, then
-#    a closed-form solve per pole.
-python scripts/calibrate.py --corpus-file corpus.txt --calib-tokens 2048 \
-    --competence-alpha 0.5 --lam 1.0 --pairs-dir pairs_v2/ --out-dir checkpoints/ \
+# 1. Calibrate the dual poles: one corpus pass caching (X, stock probs) per
+#    layer, then a closed-form solve per pole. On the real checkpoint the
+#    corpus pass is tens of minutes; the solve is seconds.
+python scripts/calibrate.py --corpus-file corpus.txt --calib-tokens 16384 \
+    --competence-alpha 1.0 --lam 1.0 --pairs-dir pairs_v4/ --out-dir checkpoints/ \
     --trust-remote-code
 
 # 2. Evaluate the arms and apply the verdict gate.
@@ -74,7 +75,19 @@ must be installed), so the flag is required for it.
 
 `calibrate.py` writes `checkpoints/observers.safetensors` (every layer's
 poles, signatures, `W_q`/`W_id`, margin `m` and `rel_mem_base`),
-`struct_e.pt` and `calibration_report.json`. `chat.py` loads that file when the
+`struct_e.pt`, `calibration_tunings.json` (silence threshold and vote
+temperature for the gate) and `calibration_report.json`. The report's
+honest number is `decision_overlap`: mean top-k set overlap between the
+clarity ranking and the stock router's actual choices. Residuals alone lie
+— a 0.15 residual once hid a ranking that agreed on only 2 of 8 experts.
+Expect `decision_overlap` >= 0.9 before an arm can pass the verdict gate,
+and raise `--calib-tokens` first if it does not: at N = hidden_size the
+ridge is underdetermined (measured held-out overlap ~0.7 at N = 2048 for
+H = 2048, improving ~+0.02 per doubling of N). The stock gate is exactly
+linear in the captured hidden state, so this is an estimation limit, not a
+modeling one. `--senate-refine-steps 200 --solve-only` re-runs decision
+cross-entropy refinement over cached pairs without re-walking the corpus.
+`chat.py` loads that file when the
 `checkpoints/` directory exists (override with `--observers PATH`); without it
 the router runs uncalibrated and `/status` says so.
 
