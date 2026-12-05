@@ -202,12 +202,30 @@ def test_senate_refine_restores_clarity_faithfulness(tmp_path):
     assert float(cos.mean()) > 0.9
 
 
+def test_calibrate_cli_warns_below_decision_token_floor(tmp_path):
+    """N >= 8192 is a measured floor, not a preference: at N=2048 == H the
+    ridge is underdetermined and heldout top-8 overlap tops out near 0.7;
+    decision fidelity needs ~8x the tokens (round-3 GPU ladder evidence)."""
+    import calibrate as calibrate_cli
+
+    with pytest.warns(UserWarning, match="8192"):
+        rc = calibrate_cli.main([
+            "--tiny-debug", "4",
+            "--calib-tokens", "2048",
+            "--competence-alpha", "0.5",
+            "--lam", "1.0",
+            "--pairs-dir", str(tmp_path / "pairs_floor"),
+            "--out-dir", str(tmp_path),
+        ])
+    assert rc == 0
+
+
 def test_calibrate_cli_tiny_debug_smoke(tmp_path):
     import calibrate as calibrate_cli
 
     rc = calibrate_cli.main([
         "--tiny-debug", "4",
-        "--calib-tokens", "2048",
+        "--calib-tokens", "8192",
         "--competence-alpha", "0.5",
         "--lam", "1.0",
         "--pairs-dir", str(tmp_path / "pairs_v2"),
@@ -217,7 +235,7 @@ def test_calibrate_cli_tiny_debug_smoke(tmp_path):
     assert (tmp_path / "observers.safetensors").exists()
     assert (tmp_path / "struct_e.pt").exists()
     report = json.loads((tmp_path / "calibration_report.json").read_text())
-    assert report["total_tokens"] == 2048 * 4
+    assert report["total_tokens"] == 8192 * 4
     for entry in report["layers"].values():
         assert math.isfinite(entry["residual_pos"]) and math.isfinite(entry["residual_neg"])
     assert list((tmp_path / "pairs_v2").glob("layer_*.safetensors"))

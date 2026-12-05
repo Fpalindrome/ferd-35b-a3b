@@ -44,10 +44,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Closed-form competence-grounded dual-pole ridge calibration.",
     )
     p.add_argument("--model", default=DEFAULT_MODEL_ID)
-    p.add_argument("--calib-tokens", type=int, default=2048,
-                   help="tokens per layer to calibrate on (validated range 2048..4096)")
-    p.add_argument("--competence-alpha", type=float, default=0.5,
-                   help="blend weight on stock router probs vs softmax(clarity), in [0, 1]")
+    p.add_argument("--calib-tokens", type=int, default=16384,
+                   help="tokens per layer to calibrate on (validated range 8192..65536)")
+    p.add_argument("--competence-alpha", type=float, default=1.0,
+                   help="blend weight on stock router probs vs softmax(clarity), in [0, 1]; "
+                        "keep 1.0 - blending an uncalibrated observer's own guess into "
+                        "its own teacher contaminates the fit")
     p.add_argument("--lam", type=float, default=1.0,
                    help="ridge penalty (relative to mean squared feature scale)")
     p.add_argument("--pairs-dir", default="pairs_v2/",
@@ -316,10 +318,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.solve_only:
         return _run_solve_only(args)
-    if not 2048 <= args.calib_tokens <= 4096:
+    if not 8192 <= args.calib_tokens <= 65536:
         warnings.warn(
             f"--calib-tokens {args.calib_tokens} is outside the validated "
-            "2048..4096 range; calibration quality may degrade", stacklevel=2
+            "8192..65536 range; decision fidelity degrades below it (at "
+            "N=2048 == H the ridge leaves heldout top-8 overlap near 0.7)",
+            stacklevel=2,
         )
     torch.manual_seed(args.seed)
     if args.tiny_debug > 0:
