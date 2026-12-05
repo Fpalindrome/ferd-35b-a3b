@@ -9,3 +9,4 @@ checkpoints/
 build/
 offload/
 data/
+pairs_v*/

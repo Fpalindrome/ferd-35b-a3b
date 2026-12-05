@@ -7,12 +7,17 @@ is pushed through the model and, per MoE layer, we cache pairs
 the distinction ``Y`` (the stock router's competence distribution when known,
 otherwise the pack's own ``softmax(clarity)``) and its *unmarked* complement
 ``1 − Y`` — Luhmann's form as a supervised target. Both poles then fall out of
-one ridge solve each — against **centered log-probs** of the marked side, i.e.
-at router-logit scale: fitting the flat [0,1] probabilities directly leaves
-clarity riding at ~1e-5, under every downstream threshold. ``a_pos`` is fit to
-the centered logits, ``a_neg`` to the same tensor with the stock top-``k``
-slots zeroed, so a fresh observer already draws the distinction the stock
-router was drawing before any RL rolls in.
+one ridge solve each — against the **centered probabilities** of the marked
+side, i.e. at decision scale: the squared loss then sits on the experts the
+stock router actually marks, whereas centered log-probs let the hundreds-of-
+experts tail dominate and the fitted ranking reproduced only ~half the stock
+top-8 despite a 0.15 residual (:func:`_logit_targets` keeps the reasoning).
+``a_pos`` is fit to the centered probabilities, ``a_neg`` to the same tensor
+with the stock top-``k`` slots zeroed, so a fresh observer already draws the
+distinction the stock router was drawing before any RL rolls in. Per-row
+scale and offset are irrelevant downstream — the gate standardizes every
+clarity row and the vote temperature is calibrated — so nothing needs the
+logit scale the first version demanded.
 
 Everything here is float32: the ridge normal equations are ill-conditioned
 enough that bf16 would lose the solution.
@@ -174,20 +179,32 @@ _MAX_SENATE_REFINE_STEPS = 200
 _REFINE_TOKENS = 64
 
 
-def _logit_targets(Yp: Tensor, top_k: int) -> tuple[Tensor, Tensor]:
-    """Router-logit targets from cached stock probabilities ``Yp [N, E]``.
+def _topk_overlap(d: Tensor, probs: Tensor, k: int) -> float:
+    """Mean fraction of the stock top-``k`` that ``d``'s top-``k`` reproduces,
+    row by row — the decision-level fidelity the ladder measures."""
+    k = min(k, d.shape[-1], probs.shape[-1])
+    a = d.topk(k, dim=-1).indices
+    b = probs.topk(k, dim=-1).indices
+    return float((a.unsqueeze(-1) == b.unsqueeze(-2)).any(-1).sum(-1).float().mean() / k)
 
-    The pair cache stores post-softmax probabilities, whose spread is far
-    flatter than the logits that produced them. ``log(Yp)`` recovers the
-    logits up to a per-row constant, and centering removes that constant, so
-    the poles are fit at logit scale. The negative target is the centered
-    tensor with the stock top-``k`` marked slots zeroed: ``a_neg`` is fit to
-    the *unmarked* logits only, and the zero band is what ``beta_neg``
-    subsequently discounts.
+
+def _logit_targets(Yp: Tensor, top_k: int) -> tuple[Tensor, Tensor]:
+    """Decision targets from cached stock probabilities ``Yp [N, E]``.
+
+    The closed form fits each expert's *probability* as a linear readout of
+    ``X`` (centering removes the per-row DC term). Centered ``log(Yp)`` was
+    fit first, but the log's tail — hundreds of near-zero experts swinging
+    over many nats — dominates the squared loss, and the fitted ranking then
+    agrees with the stock top-8 on only ~0.5 of its experts even where the
+    residual reads 0.15. Probability scale puts the loss mass where the
+    decision is: on the marked experts (real Qwen pairs, heldout top-8
+    overlap 0.72 vs 0.57). The vote softmax and the standardized gate are
+    invariant to the remaining per-row scale/offset, so logit scale buys
+    nothing the ranking needs. The negative target is the same tensor with
+    the stock top-``k`` slots zeroed: ``a_neg`` is fit to the *unmarked*
+    experts only, and the zero band is what ``beta_neg`` discounts.
     """
-    tiny = torch.finfo(torch.float32).tiny
-    lp = torch.log(Yp.clamp_min(tiny))
-    Yt_pos = lp - lp.mean(dim=-1, keepdim=True)
+    Yt_pos = Yp - Yp.mean(dim=-1, keepdim=True)
     sel = torch.zeros_like(Yp, dtype=torch.bool)
     sel.scatter_(-1, Yp.topk(min(top_k, Yp.shape[-1]), dim=-1).indices, True)
     return Yt_pos, Yt_pos.masked_fill(sel, 0.0)
@@ -274,23 +291,24 @@ def _senate_refine(
     ``forward_layer`` over ``_REFINE_TOKENS`` of that layer's own cached
     calibration stream (the senate reads the reps those forwards just
     captured — a bare loop finds no rep at step 1, and re-using one graph
-    backprops through a freed graph at step 2), scores a scale-free clarity
-    alignment — ``1 − cos`` between the centered clarity row and the centered
-    logit target (MSE cannot work here: the field rides at whatever scale the
-    poles happen to sit on, and an absolute-error gradient at clarity scale
-    moves the parameters nowhere) — and takes one joint Adam step over the
-    poles *and* the projections. The clarity term runs regardless of band
-    depth; the senate term only adds when the cross-band penalty is active
-    (single-band configs have none). Refinement requires Luhmann routing:
-    under a ``stock_router`` config ``forward_layer`` raises ``ValueError``
-    before anything is consulted. The forward advances the session memories
-    (``rel_mem``, ``ema_win``) on the calibration stream; ``rel_mem_base`` is
-    never written. The router's prior train/eval mode is restored.
+    backprops through a freed graph at step 2), scores the cross-entropy of
+    ``softmax(d)`` against the stock routing distribution, and takes one
+    joint Adam step over the poles *and* the projections. Cross-entropy is
+    the decision-level loss: its gradient is ``softmax(d) − p_stock``, so it
+    pushes probability mass onto exactly the experts the stock router marks,
+    where a cosine on the centered logit field happily trades the marked
+    head for the unmarked tail (real pairs: cos +0.88 but top-8 overlap
+    0.26). The clarity term runs regardless of band depth; the senate term
+    only adds when the cross-band penalty is active (single-band configs have
+    none). Refinement requires Luhmann routing: under a ``stock_router``
+    config ``forward_layer`` raises ``ValueError`` before anything is
+    consulted. The forward advances the session memories (``rel_mem``,
+    ``ema_win``) on the calibration stream; ``rel_mem_base`` is never
+    written. The router's prior train/eval mode is restored.
     """
     record = {"steps_run": 0, "loss_start": None, "loss_end": None}
     streams = {L: pairs[L][0].to(torch.float32) for L in sorted(pairs)}
-    targets = {L: _logit_targets(pairs[L][1].to(torch.float32), router.cfg.top_k)[0]
-               for L in sorted(pairs)}
+    targets = {L: pairs[L][1].to(torch.float32) for L in sorted(pairs)}
     prior_training = router.training
     router.train()
     try:
@@ -302,10 +320,8 @@ def _senate_refine(
                 router.forward_layer(L, x)             # senate rep feed
                 d = router.packs[L].clarity(x)[0]      # grad-carrying clarity
                 t = targets[L][: x.shape[1]]
-                dc = d - d.mean(-1, keepdim=True)
-                tc = t - t.mean(-1, keepdim=True)
-                cos = (dc * tc).sum(-1) / (dc.norm(dim=-1) * tc.norm(dim=-1) + 1e-6)
-                loss = (1.0 - cos).mean()
+                t = t / t.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+                loss = -(t * torch.log_softmax(d, dim=-1)).sum(dim=-1).mean()
                 total = loss if total is None else total + loss
             senate = router.senate_loss()              # None when bands inactive
             if senate is not None:
@@ -333,12 +349,13 @@ def calibrate(
 ) -> dict:
     """Fit both poles of every layer in closed form and report the residuals.
 
-    Per layer the marked probabilities are turned into centered logit targets
-    (:func:`_logit_targets`), then ``A = ridge_solve(X, Yt_pos, lam)`` and
+    Per layer the marked probabilities are turned into centered probability
+    targets (:func:`_logit_targets`), then ``A = ridge_solve(X, Yt_pos, lam)`` and
     ``pack.a_pos.data = Aᵀ`` (likewise ``a_neg`` against the top-``k``-masked
     target); the poles are the solution of a least-squares problem, so this
     replaces the init outright rather than nudging it. Optionally polishes the
-    result with up to ``senate_refine_steps`` SGD steps on clarity MSE plus
+    result with up to ``senate_refine_steps`` Adam steps on decision
+    cross-entropy plus
     ``router.senate_loss()`` to align the whole clarity field with the stock
     routing — the count is clamped into ``0..200`` rather than rejected;
     :func:`_senate_refine` refreshes each layer's rep before every step, which
@@ -354,7 +371,10 @@ def calibrate(
     ``{"layers": {L: {"n_tokens", "lam", "residual_pos", "residual_neg"}},
     "total_tokens", "wall_seconds", "competence_alpha",
     "senate_refine": {"steps_requested", "steps_run", "loss_start", "loss_end"},
-    "tunings": {...}}``.
+    "tunings": {...}}``, with each layer also carrying ``decision_overlap``
+    — the top-``k`` overlap between the final clarity ranking and the stock
+    top-``k`` — under a top-level ``decision_overlap`` mean. This is the
+    number the ladder lives or dies by; residuals alone hid the failure mode.
     """
     requested = int(senate_refine_steps)
     steps = max(0, min(requested, _MAX_SENATE_REFINE_STEPS))
@@ -390,6 +410,15 @@ def calibrate(
 
     if steps:
         report["senate_refine"].update(_senate_refine(router, pairs, steps))
+
+    with torch.no_grad():                       # decision-level fidelity
+        overlaps = {}
+        for L, (X, Yp, _) in sorted(pairs.items()):
+            d = router.packs[L].clarity(X.to(torch.float32).unsqueeze(0))[0]
+            overlaps[L] = _topk_overlap(d, Yp.to(torch.float32), router.cfg.top_k)
+            report["layers"][L]["decision_overlap"] = overlaps[L]
+        report["decision_overlap"] = (
+            sum(overlaps.values()) / len(overlaps) if overlaps else 0.0)
 
     report["tunings"] = _calibrate_tunings(router, pairs)
     out = Path(out_dir)

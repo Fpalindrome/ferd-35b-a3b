@@ -36,11 +36,14 @@ def test_collect_pairs_shapes_and_persistence(tiny_cfg, tmp_path):
         assert (tmp_path / f"layer_{L}.safetensors").exists()
 
 def test_calibrate_overwrites_poles_and_reports(tiny_cfg, tmp_path):
-    # Y_pos is a probability distribution (what collect_pairs caches), so the
-    # poles are fit to *centered log-probs*: router-logit scale, not [0,1] mass.
+    # Y_pos is a probability distribution (what collect_pairs caches), and the
+    # decision target is the centered probability itself: loss mass sits on the
+    # marked experts, which is what the ranking must reproduce.
     router = LuhmannRouter(tiny_cfg); router.eval()
     torch.manual_seed(2)
-    A_true = torch.randn(tiny_cfg.hidden_size, tiny_cfg.num_experts)
+    # Soft, stock-like competence: saturated one-hot targets are not linear in
+    # X at any sample size, and the real stock router is near-uniform.
+    A_true = torch.randn(tiny_cfg.hidden_size, tiny_cfg.num_experts) * 0.1
     pairs = {L: (X := torch.randn(64, tiny_cfg.hidden_size),
                  torch.softmax(0.5 * (X @ A_true), dim=-1), None)
              for L in range(tiny_cfg.num_hidden_layers)}
@@ -51,9 +54,12 @@ def test_calibrate_overwrites_poles_and_reports(tiny_cfg, tmp_path):
     report = calibrate(router, pairs, lam=1e-3, out_dir=str(tmp_path))
     assert not torch.equal(router.packs[0].a_pos, before)
     X, Yp, _ = pairs[0]
-    lp = torch.log(Yp.clamp_min(torch.finfo(torch.float32).tiny))
-    Yt = lp - lp.mean(dim=-1, keepdim=True)
-    assert torch.allclose(X @ router.packs[0].a_pos.T, Yt, atol=0.2)
+    Yt = Yp - Yp.mean(dim=-1, keepdim=True)
+    # probabilities saturate (softmax is nonlinear in X), so unlike the old
+    # log target this fit keeps a real relative residual; what must hold is
+    # that the poles land on the decision target at probability scale.
+    assert float((X @ router.packs[0].a_pos.T - Yt).norm() / Yt.norm()) < 0.5
+    assert report["layers"][0]["residual_pos"] < 0.5
     assert report["total_tokens"] == 64 * tiny_cfg.num_hidden_layers
     save_observers(router, str(tmp_path))
     from safetensors.torch import load_file
@@ -113,6 +119,61 @@ def test_calibrate_refinement_runs_without_senate(tiny_cfg, tmp_path):
     assert not torch.equal(a_before, router.packs[0].a_pos)
     assert report["total_tokens"] == 16 * tiny_cfg.num_hidden_layers
     assert router.training  # prior mode restored
+
+
+def _decision_fixture(H, E, N, seed=0, decay=1.0):
+    """Hidden states with a Qwen-like decaying singular spectrum and a linear
+    softmax teacher — the regime the calibration must identify in. The teacher
+    stays soft (per-logit std 1, stock competence near-uniform): saturated
+    one-hot targets are not linear in X at any sample size."""
+    torch.manual_seed(seed)
+    s = torch.tensor([(i + 1.0) ** -decay for i in range(H)])
+    X = torch.randn(N, H) @ torch.diag(s) @ torch.linalg.qr(torch.randn(H, H))[0]
+    p = torch.softmax(X @ (torch.randn(H, E) / H ** 0.5), dim=-1)
+    return X, p
+
+
+def _full_geom_cfg():
+    """Observer geometry matching the locked Qwen4 defaults (od == ri == H):
+    the clarity readout is then an isometry, so closed-form poles transfer to
+    the clarity field exactly. tiny_cfg's od=8 subspace cannot carry it."""
+    return FerdConfig(num_hidden_layers=4, hidden_size=32, num_experts=16,
+                      num_experts_per_tok=4, top_k=4, moe_intermediate_size=8,
+                      rank_identity=32, observer_dim=32)
+
+
+def test_calibrate_reports_decision_overlap(tmp_path):
+    """The calibration report must carry the decision-level fidelity the ladder
+    actually measures: top-k overlap between the clarity ranking and the stock
+    top-k on the calibration stream. Residuals at logit scale hid the failure
+    mode (residual 0.15 while only 2/8 experts per token agreed)."""
+    cfg = _full_geom_cfg()
+    router = LuhmannRouter(cfg); router.eval()
+    X, p = _decision_fixture(cfg.hidden_size, cfg.num_experts, 64, decay=0.4)
+    pairs = {L: (X, p, None) for L in range(cfg.num_hidden_layers)}
+    report = calibrate(router, pairs, lam=0.05, out_dir=str(tmp_path),
+                       senate_refine_steps=0)
+    assert 0.0 <= report["decision_overlap"] <= 1.0
+    assert report["decision_overlap"] > 0.5
+    for L in range(cfg.num_hidden_layers):
+        assert 0.0 <= report["layers"][L]["decision_overlap"] <= 1.0
+
+
+def test_senate_refine_does_not_degrade_decision_overlap(tmp_path):
+    """Cosine/logit-scale alignment can raise field correlation while shredding
+    the top-k ranking (real pairs: cos +0.88 but overlap 0.26). Refinement must
+    not leave the decision overlap below the closed-form fit."""
+    cfg = _full_geom_cfg()
+    X, p = _decision_fixture(cfg.hidden_size, cfg.num_experts, 96,
+                             seed=1, decay=0.4)
+    mk = lambda: {L: (X.clone(), p.clone(), None)
+                  for L in range(cfg.num_hidden_layers)}
+    r0 = LuhmannRouter(cfg); r0.eval()
+    fit = calibrate(r0, mk(), lam=0.05, out_dir=str(tmp_path), senate_refine_steps=0)
+    r1 = LuhmannRouter(cfg); r1.eval()
+    ref = calibrate(r1, mk(), lam=0.05, out_dir=str(tmp_path), senate_refine_steps=120)
+    assert ref["decision_overlap"] > 0.9
+    assert ref["decision_overlap"] >= fit["decision_overlap"] - 0.02
 
 
 def test_senate_refine_restores_clarity_faithfulness(tmp_path):
@@ -491,7 +552,7 @@ def _prob_pairs(cfg, n=48, seed=7):
     return {L: (X, Yp, 1.0 - Yp) for L in range(cfg.num_hidden_layers)}
 
 
-def test_calibrate_fits_centered_logit_targets(tiny_cfg, tmp_path, monkeypatch):
+def test_calibrate_fits_decision_targets(tiny_cfg, tmp_path, monkeypatch):
     import ferd_35b_a3b.ridge as ridge_mod
 
     router = LuhmannRouter(tiny_cfg); router.eval()
@@ -507,8 +568,7 @@ def test_calibrate_fits_centered_logit_targets(tiny_cfg, tmp_path, monkeypatch):
     calibrate(router, pairs, lam=1e-3, out_dir=str(tmp_path))
 
     _, Yp, _ = pairs[0]
-    lp = torch.log(Yp.clamp_min(torch.finfo(torch.float32).tiny))
-    expected_pos = lp - lp.mean(dim=-1, keepdim=True)
+    expected_pos = Yp - Yp.mean(dim=-1, keepdim=True)
     sel = torch.zeros_like(Yp, dtype=torch.bool)
     sel.scatter_(-1, Yp.topk(tiny_cfg.top_k, dim=-1).indices, True)
     expected_neg = expected_pos.masked_fill(sel, 0.0)
