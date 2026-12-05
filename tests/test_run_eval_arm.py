@@ -105,3 +105,12 @@ def test_command_template_runner():
         ev.run_bench("gsm8k", f'"{exe}" -c "import sys; sys.exit(3)"')
     with pytest.raises(ValueError):                        # no literal "None"
         ev.run_bench("gsm8k", f'"{exe}" -c "{ok}" {{ctx_len}}')
+
+def test_ppl_bench_on_ladder_carries_arm_env():
+    probe = ("import os, json; print(json.dumps("
+             "{'arm': os.environ.get('FERD_ARM')}))")
+    exe = sys.executable.replace(os.sep, "/")
+    r = ev.run_bench("ppl", f'"{exe}" -c "{probe}"', arm="random8")
+    assert r == {"arm": "random8"}                      # subprocess sees the arm
+    r2 = ev.run_bench("ppl", f'"{exe}" -c "{probe}"')
+    assert r2 == {"arm": None}                          # default: unset

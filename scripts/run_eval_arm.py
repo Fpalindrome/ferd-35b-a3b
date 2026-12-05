@@ -71,9 +71,12 @@ ARMS: dict[str, dict] = {
 
 # Benchmark ladder per spec section 5; every bench gets its own subprocess
 # invocation through the injected runner. ``mrcr`` needs an explicit context
-# length because its cost scales superlinearly.
+# length because its cost scales superlinearly. ``ppl`` is the bring-up bench:
+# next-token perplexity over a held-out corpus slice — the only ladder entry
+# that scores an arm's dispatch end to end without dataset downloads or a
+# code sandbox.
 BENCH_ARMS: tuple[str, ...] = (
-    "mmlu_redux", "gsm8k", "ifeval", "lcb", "humaneval", "mrcr",
+    "mmlu_redux", "gsm8k", "ifeval", "lcb", "humaneval", "mrcr", "ppl",
 )
 
 def check_verdict(metrics: dict) -> list[str]:
@@ -148,7 +151,8 @@ def parse_nvidia_smi_used_mib(stdout: str) -> list[int]:
     return used
 
 
-def run_bench(bench: str, runner, *, ctx_len: int | None = None) -> dict:
+def run_bench(bench: str, runner, *, ctx_len: int | None = None,
+              arm: str | None = None) -> dict:
     """Run one benchmark ladder entry through an injected ``runner``.
 
     ``runner`` is either a callable ``runner(bench, ctx_len=...) -> dict`` (an
@@ -157,6 +161,9 @@ def run_bench(bench: str, runner, *, ctx_len: int | None = None) -> dict:
     replaced by the bench name and ``{ctx_len}`` by the context length — a
     template carrying ``{ctx_len}`` without one is refused, never fed the
     literal ``"None"``. The command's stdout must be one JSON metrics object.
+    When ``arm`` is given it is handed to a subprocess runner through the
+    ``FERD_ARM`` environment variable (the template's slots carry only the
+    bench name; the arm is the ladder process's own context).
     ``mrcr`` requires ``ctx_len``.
     """
     if bench not in BENCH_ARMS:
@@ -182,7 +189,8 @@ def run_bench(bench: str, runner, *, ctx_len: int | None = None) -> dict:
             tok.replace("{arm}", bench).replace("{ctx_len}", str(ctx_len))
             for tok in cmd
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        env = dict(os.environ, FERD_ARM=arm) if arm else None
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
         if proc.returncode != 0:
             raise RuntimeError(
                 f"bench {bench} failed (exit {proc.returncode}): "
@@ -404,7 +412,8 @@ def _run_real(args: argparse.Namespace, overrides: dict) -> int:
     results: dict[str, dict] = {}
     for bench in benches:
         try:
-            results[bench] = run_bench(bench, runner, ctx_len=args.ctx_len)
+            results[bench] = run_bench(bench, runner, ctx_len=args.ctx_len,
+                                       arm=args.arm)
         except (ValueError, RuntimeError, json.JSONDecodeError) as err:
             print(f"ferd-eval-arm: {err}", file=sys.stderr)
             return 2
