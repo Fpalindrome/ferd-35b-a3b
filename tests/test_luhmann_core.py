@@ -38,3 +38,28 @@ def test_clarity_dims_of_identity_and_observer_space_are_independent(tiny_cfg):
     d = pack.clarity(torch.randn(2, 3, tiny_cfg.hidden_size))
     assert d.shape == (2, 3, tiny_cfg.num_experts)
     assert d.dtype == torch.float32 and torch.isfinite(d).all()
+
+def test_observer_init_is_faithful_isometry(tiny_cfg):
+    """Fresh packs start as a faithful observer: W_q rows orthonormal, W_id onto,
+    and expert signatures shared — so clarity begins as a scaled readout of the
+    poles calibration fits, and refinement learns differentiation from there."""
+    pack = LuhmannObserverPack(tiny_cfg)
+    od = tiny_cfg.observer_dim
+    assert torch.allclose(pack.W_q.weight @ pack.W_q.weight.T, torch.eye(od), atol=1e-5)
+    assert torch.allclose(pack.W_id.weight @ pack.W_id.weight.T, torch.eye(od), atol=1e-5)
+
+def test_fresh_pack_clarity_tracks_pole_field(tiny_cfg):
+    """With observer_dim == hidden_size, fresh clarity must be the fitted-pole
+    field ``<x, a_pos − β·a_neg>`` up to scale — calibration is worthless if the
+    observation map scrambles the poles it just fit (rank-64 W_q did: pole/field
+    correlation collapsed from +0.99 to +0.01 on real pairs)."""
+    import torch.nn.functional as F
+    tiny_cfg.observer_dim = tiny_cfg.hidden_size
+    tiny_cfg.rank_identity = tiny_cfg.hidden_size
+    pack = LuhmannObserverPack(tiny_cfg)
+    x = torch.randn(1, 16, tiny_cfg.hidden_size)
+    d = pack.clarity(x)[0]
+    lp = x[0] @ (pack.a_pos - tiny_cfg.beta_neg * pack.a_neg).T
+    d = d - d.mean(-1, keepdim=True); lp = lp - lp.mean(-1, keepdim=True)
+    cos = (d * lp).sum(-1) / (d.norm(dim=-1) * lp.norm(dim=-1) + 1e-9)
+    assert cos.mean() > 0.99

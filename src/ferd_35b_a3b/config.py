@@ -59,8 +59,8 @@ class FerdConfig:
     dtype: str = "bfloat16"
 
     # V4 Luhmannian observation core.
-    rank_identity: int = 64
-    observer_dim: int = 64
+    rank_identity: int = 2048
+    observer_dim: int = 2048
     beta_neg: float = 0.5
     resonance_threshold: float = 0.0
     vote_temperature: float = 1.0

@@ -115,6 +115,32 @@ def test_calibrate_refinement_runs_without_senate(tiny_cfg, tmp_path):
     assert router.training  # prior mode restored
 
 
+def test_senate_refine_restores_clarity_faithfulness(tmp_path):
+    """Refinement must actually pull the clarity field back onto the stock-logit
+    field. Starting from scrambled expert signatures, MSE + lr-1e-3 SGD cannot
+    do it (the field rides at init scale; the loss moves ~1e-4 in 200 steps),
+    so the pass needs a scale-free loss and a real optimizer."""
+    cfg = FerdConfig(num_hidden_layers=1, hidden_size=16, num_experts=8,
+                     num_experts_per_tok=8, top_k=4, moe_intermediate_size=8,
+                     rank_identity=16, observer_dim=16)
+    torch.manual_seed(3)
+    router = LuhmannRouter(cfg)
+    with torch.no_grad():
+        router.packs[0].struct_e.normal_(std=1.0)      # scramble the signatures
+    A_true = torch.randn(16, 8)
+    X = torch.randn(96, 16)
+    p = torch.softmax(X @ A_true, dim=-1)
+    pairs = {0: (X, p, p.clone())}
+    calibrate(router, pairs, lam=1.0, out_dir=str(tmp_path), senate_refine_steps=200)
+    lp = torch.log(p.clamp_min(torch.finfo(torch.float32).tiny))
+    t = lp - lp.mean(dim=-1, keepdim=True)
+    with torch.no_grad():
+        d = router.packs[0].clarity(X.unsqueeze(0))[0]
+    d = d - d.mean(dim=-1, keepdim=True)
+    cos = (d * t).sum(-1) / (d.norm(dim=-1) * t.norm(dim=-1) + 1e-9)
+    assert float(cos.mean()) > 0.9
+
+
 def test_calibrate_cli_tiny_debug_smoke(tmp_path):
     import calibrate as calibrate_cli
 

@@ -269,13 +269,16 @@ def _senate_refine(
 
     The closed-form poles reproduce the stock router along one linear
     readout, but the clarity ``d`` the router votes on composes those poles
-    with the ``W_q``/``W_id``/``struct_e`` init, so the field lands
+    with the ``W_q``/``W_id``/``struct_e`` init, so the field can land
     mis-scaled and mis-shaped. Each step re-runs a grad-enabled
     ``forward_layer`` over ``_REFINE_TOKENS`` of that layer's own cached
     calibration stream (the senate reads the reps those forwards just
     captured — a bare loop finds no rep at step 1, and re-using one graph
-    backprops through a freed graph at step 2), adds a clarity MSE against the
-    layer's centered-logit target, and takes one joint SGD step over the
+    backprops through a freed graph at step 2), scores a scale-free clarity
+    alignment — ``1 − cos`` between the centered clarity row and the centered
+    logit target (MSE cannot work here: the field rides at whatever scale the
+    poles happen to sit on, and an absolute-error gradient at clarity scale
+    moves the parameters nowhere) — and takes one joint Adam step over the
     poles *and* the projections. The clarity term runs regardless of band
     depth; the senate term only adds when the cross-band penalty is active
     (single-band configs have none). Refinement requires Luhmann routing:
@@ -291,15 +294,19 @@ def _senate_refine(
     prior_training = router.training
     router.train()
     try:
-        opt = torch.optim.SGD(router.parameters(), lr=1e-3)
+        opt = torch.optim.Adam(router.parameters(), lr=1e-2)
         for _ in range(steps):
             total = None
             for L, X in streams.items():
                 x = X[:_REFINE_TOKENS].unsqueeze(0)
                 router.forward_layer(L, x)             # senate rep feed
-                d = router.packs[L].clarity(x)         # grad-carrying clarity
-                mse = (d[0] - targets[L][: x.shape[1]]).pow(2).mean()
-                total = mse if total is None else total + mse
+                d = router.packs[L].clarity(x)[0]      # grad-carrying clarity
+                t = targets[L][: x.shape[1]]
+                dc = d - d.mean(-1, keepdim=True)
+                tc = t - t.mean(-1, keepdim=True)
+                cos = (dc * tc).sum(-1) / (dc.norm(dim=-1) * tc.norm(dim=-1) + 1e-6)
+                loss = (1.0 - cos).mean()
+                total = loss if total is None else total + loss
             senate = router.senate_loss()              # None when bands inactive
             if senate is not None:
                 total = total + senate

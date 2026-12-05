@@ -143,11 +143,27 @@ class LuhmannObserverPack(nn.Module):
         self.a_pos = nn.Parameter(torch.randn(E, H) * 0.02)
         self.a_neg = nn.Parameter(torch.randn(E, H) * 0.02)
         # Structural signature of each expert in identity space; it is embedded
-        # by W_id into observer space to give the unit signature u_e.
-        self.struct_e = nn.Parameter(torch.randn(E, ri) * 0.02)
+        # by W_id into observer space to give the unit signature u_e. Start all
+        # experts at one shared signature plus small noise: after normalize the
+        # u_e stay one common direction, so fresh clarity is a scaled readout
+        # of the poles — differentiation is learned, not accidental.
+        self.struct_e = nn.Parameter(torch.ones(E, ri) + 0.05 * torch.randn(E, ri))
 
         self.W_q = nn.Linear(H, od, bias=False)
         self.W_id = nn.Linear(ri, od, bias=False)
+        # Isometric observation maps: W_qᵀW_q (resp. W_idᵀ...) is an orthogonal
+        # projection, never a scrambling random matrix. With the shared
+        # signature this makes clarity = <x, a_pos − β·a_neg>/√od exactly when
+        # od == H; when od < H it is the same field confined to a rank-od
+        # subspace, and nothing more can be asked of it.
+        def _iso(out: int, inn: int) -> torch.Tensor:
+            w = torch.zeros(out, inn)
+            k = min(out, inn)
+            w[range(k), range(k)] = 1.0
+            return w
+        with torch.no_grad():
+            self.W_q.weight.copy_(_iso(od, H))
+            self.W_id.weight.copy_(_iso(od, ri))
 
         # Fixed L2-unit identity embedding: never trained, feeds alliance
         # affinity rather than the clarity form itself.
