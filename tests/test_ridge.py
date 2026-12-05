@@ -159,12 +159,40 @@ def test_calibrate_reports_decision_overlap(tmp_path):
         assert 0.0 <= report["layers"][L]["decision_overlap"] <= 1.0
 
 
+def test_senate_refine_sees_beyond_the_first_window(tmp_path):
+    """Refinement must cycle through the calibration stream, not polish the
+    same leading window 200 times: at od=H the poles have ~4k parameters per
+    layer, and 200 Adam steps on 64 tokens memorizes them while dragging the
+    closed-form fit for every other token (round-2 post-refinements destroyed
+    bare-pole overlap exactly this way)."""
+    cfg = _full_geom_cfg()
+    torch.manual_seed(5)
+    r1 = LuhmannRouter(cfg)
+    torch.manual_seed(5)
+    r2 = LuhmannRouter(cfg)
+    assert torch.equal(r1.packs[0].a_pos, r2.packs[0].a_pos)
+    X, p = _decision_fixture(cfg.hidden_size, cfg.num_experts, 128,
+                             seed=1, decay=0.4)
+    X2, p2 = _decision_fixture(cfg.hidden_size, cfg.num_experts, 128,
+                               seed=7, decay=0.4)
+    # identical leading 64 tokens, disjoint remainder
+    pairs1 = {0: (X, p, None)}
+    pairs2 = {0: (torch.cat([X[:64], X2[64:]]),
+                  torch.cat([p[:64], p2[64:]]), None)}
+    from ferd_35b_a3b.ridge import _senate_refine
+    _senate_refine(r1, pairs1, 40)
+    _senate_refine(r2, pairs2, 40)
+    assert not torch.equal(r1.packs[0].a_pos, r2.packs[0].a_pos), \
+        "refine ignored every token outside the first window"
+
+
 def test_senate_refine_does_not_degrade_decision_overlap(tmp_path):
     """Cosine/logit-scale alignment can raise field correlation while shredding
     the top-k ranking (real pairs: cos +0.88 but overlap 0.26). Refinement must
-    not leave the decision overlap below the closed-form fit."""
+    not leave the decision overlap below the closed-form fit — including on the
+    tail of the stream, which a leading-window-only polish never sees."""
     cfg = _full_geom_cfg()
-    X, p = _decision_fixture(cfg.hidden_size, cfg.num_experts, 96,
+    X, p = _decision_fixture(cfg.hidden_size, cfg.num_experts, 256,
                              seed=1, decay=0.4)
     mk = lambda: {L: (X.clone(), p.clone(), None)
                   for L in range(cfg.num_hidden_layers)}
@@ -174,6 +202,12 @@ def test_senate_refine_does_not_degrade_decision_overlap(tmp_path):
     ref = calibrate(r1, mk(), lam=0.05, out_dir=str(tmp_path), senate_refine_steps=120)
     assert ref["decision_overlap"] > 0.9
     assert ref["decision_overlap"] >= fit["decision_overlap"] - 0.02
+    from ferd_35b_a3b.ridge import _topk_overlap
+    with torch.no_grad():
+        tail = X[128:]
+        ov_fit = _topk_overlap(r0.packs[0].clarity(tail.unsqueeze(0))[0], p[128:], 4)
+        ov_ref = _topk_overlap(r1.packs[0].clarity(tail.unsqueeze(0))[0], p[128:], 4)
+    assert ov_ref >= ov_fit - 0.02
 
 
 def test_senate_refine_restores_clarity_faithfulness(tmp_path):

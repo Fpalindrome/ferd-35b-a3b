@@ -289,9 +289,13 @@ def _senate_refine(
     with the ``W_q``/``W_id``/``struct_e`` init, so the field can land
     mis-scaled and mis-shaped. Each step re-runs a grad-enabled
     ``forward_layer`` over ``_REFINE_TOKENS`` of that layer's own cached
-    calibration stream (the senate reads the reps those forwards just
-    captured — a bare loop finds no rep at step 1, and re-using one graph
-    backprops through a freed graph at step 2), scores the cross-entropy of
+    calibration stream — a window that cycles through the stream step by
+    step, so every token is polished about once per pass and none 200 times
+    while the rest go unseen (the round-2 refine memorized its leading
+    window and dragged every other token's fit with it). The senate reads
+    the reps those forwards just captured — a bare loop finds no rep at
+    step 1, and re-using one graph backprops through a freed graph at
+    step 2. The step scores the cross-entropy of
     ``softmax(d)`` against the stock routing distribution, and takes one
     joint Adam step over the poles *and* the projections. Cross-entropy is
     the decision-level loss: its gradient is ``softmax(d) − p_stock``, so it
@@ -309,17 +313,30 @@ def _senate_refine(
     record = {"steps_run": 0, "loss_start": None, "loss_end": None}
     streams = {L: pairs[L][0].to(torch.float32) for L in sorted(pairs)}
     targets = {L: pairs[L][1].to(torch.float32) for L in sorted(pairs)}
+
+    def _window(t: Tensor, start: int) -> Tensor:
+        """``_REFINE_TOKENS`` rows of ``t`` starting at ``start``, wrapping."""
+        w = t[start:start + _REFINE_TOKENS]
+        if w.shape[0] < _REFINE_TOKENS:
+            w = torch.cat([w, t[:_REFINE_TOKENS - w.shape[0]]])
+        return w
+
     prior_training = router.training
     router.train()
     try:
         opt = torch.optim.Adam(router.parameters(), lr=1e-2)
-        for _ in range(steps):
+        for step in range(steps):
             total = None
             for L, X in streams.items():
-                x = X[:_REFINE_TOKENS].unsqueeze(0)
+                # Cycle the window through the stream: polishing the same 64
+                # tokens 200 times memorizes them and drags the closed-form
+                # fit for every other token (the round-2 refine destroyed
+                # bare-pole overlap exactly that way).
+                st = (step * _REFINE_TOKENS) % X.shape[0]
+                x = _window(X, st).unsqueeze(0)
                 router.forward_layer(L, x)             # senate rep feed
                 d = router.packs[L].clarity(x)[0]      # grad-carrying clarity
-                t = targets[L][: x.shape[1]]
+                t = _window(targets[L], st)
                 t = t / t.sum(dim=-1, keepdim=True).clamp_min(1e-12)
                 loss = -(t * torch.log_softmax(d, dim=-1)).sum(dim=-1).mean()
                 total = loss if total is None else total + loss
