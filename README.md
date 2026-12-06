@@ -13,6 +13,14 @@ falling back to the locked 40-layer / 256-expert / 2048-hidden defaults):
 Attention, `ngram_vocab_size_base = 10_000_000`, `ple_embed_dim = 2048`,
 dtype `bfloat16`.
 
+## Docs
+
+- [docs/architecture.md](docs/architecture.md) — routing pipeline, module
+  map, calibration economics, D2 co-adaptation memory path, conventions.
+- [spec](docs/superpowers/specs/2026-12-04-ferd-35b-a3b-v4-luhmann-moe-spec.md)
+  and [plan](docs/superpowers/plans/2026-12-04-ferd-35b-a3b-v4-luhmann-moe.md)
+  — the V4 design as specified and executed (14 tasks).
+
 ## What is in the box
 
 | Module | Role |

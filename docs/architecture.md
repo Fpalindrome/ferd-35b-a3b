@@ -1,0 +1,107 @@
+# Architecture — ferd-35b-a3b
+
+`ferd-35b-a3b` replaces the learned top-k gate of `Qwen/Qwen4-35b-A3B`
+(40 MoE layers × 256 experts, top-8, hidden 2048, moe_intermediate 512)
+with a **V4 Luhmannian committee router (HGL-PPV)**: frozen-trunk
+observational observers per layer elect experts through a two-stage
+attention/electorality pipeline, calibrated offline against stock routing,
+optionally co-adapted to its own routing with rank-4 LoRA. Everything runs
+on one 24 GiB RTX 3090 with 64 GiB RAM.
+
+## Data flow
+
+```mermaid
+flowchart LR
+  corpus[calib corpus text] -->|collect-v9| pairs[pairs_v4/: X, Y_neg, Y_pos per layer, 16384 tok/layer]
+  pairs -->|closed-form ridge| obs[checkpoints/observers.safetensors poles + tunings]
+  obs -->|CE refine, rotating windows| obs
+  obs -->|load_observers| router[LuhmannRouter]
+  router --> run_eval[scripts/run_eval_arm.py --bench ppl --verdict]
+  router --> chat[scripts/chat.py REPL]
+  corpus -->|train_coadapt, routing fixed| lora[results/coadapt_step50/100/150.safetensors]
+  lora -->|bench_real --coadapt| run_eval
+  ckpt[(HF snapshot: 128 ngram shards + 974 weight tensors)] -->|ple_stream gather| router
+  ckpt -->|accelerate device_map: gpu/cpu/disk| run_eval
+```
+
+## Routing pipeline (per MoE layer, per token)
+
+The arm hooks (`bench_real.install_*`) replace `mlp.gate`'s output with the
+committee's `[B, T, k]` route; `mlp.experts` is patched by `lora.attach`
+when co-adapted weights are present.
+
+1. **clarity** — `LuhmannObserverPack.clarity(x)`: normalized attention of
+   the layer input onto learned pole pairs (`a_pos`, `a_neg`, 256×2048
+   fp32 per layer) → per-expert evidence logits `d`.
+2. **stage A scores** — `stage_a_scores(d)`:
+   `d` plus `eta_affinity · softmax(d) @ rel_mem` (alliance memory, `[E,E]`)
+   plus `ema_win` occupancy prior; `tau_percentile` prunes candidacy.
+   Buffers are updated **functionally** (never in-place — in-place writes
+   broke the autograd version contract under co-adaptation, see
+   `tests/test_rel_mem.py`).
+3. **silence gate** — votes below `tau_silence` go silent; `vote_temperature`
+   softens; `stock_topk_entropy` bounds the expected decision entropy.
+   The `luhmann_v4_silent_gate` arm stops here (gate-only, ov 0.97 vs stock).
+4. **stage B election** — senate representatives (`rep_idx`, `rep_state`)
+   distribute dispatch mass; output `ElectResult(expert_idx, weights,
+   skipped)` with renormalized weights (`probs_sel / Σ · mass`).
+5. **expert execution** — sparse loop over hit experts; with LoRA: per-expert
+   `delta = scale · ((x @ Aᵀ) @ Bᵀ)` added to `F.linear` on the *elected*
+   subset only (never a dense `[E, T, H]` materialization).
+
+`reset_session()` restores `rel_mem` from `rel_mem_base` bitwise and zeroes
+counters — every eval arm and every chat session starts deterministic.
+
+## Modules
+
+| Path | Responsibility |
+| --- | --- |
+| `src/.../config.py` | `FerdConfig`: locked model dims + router params (`tau_silence`, `vote_temperature`, `stock_topk_entropy`, `tau_percentile`, `eta_affinity`, `gamma_rel`, `eta_rel`, `ema_win_decay`, competence-alpha). |
+| `src/.../luhmann.py` | `LuhmannObserverPack` (clarity, stage A, `rel_mem`/`ema_win` buffers, `observe_update`, `update_ema_win`, `reset_session`), `LuhmannRouter`, `ElectResult`, stage-B senate election. |
+| `src/.../ridge.py` | Calibration: `collect_pairs` (X, Y_neg, Y_pos streams per layer), closed-form `ridge_solve` (centered-probability decision targets), decision-CE refine over **rotating windows**, `_topk_overlap` (the honest `decision_overlap` metric), `_calibrate_tunings`, `save_observers` / `load_observers(path, router)`. |
+| `src/.../ple_stream.py` | `ShardedTable` + `StreamingNGramEmbedding`: serve the 160,003,584×128 bf16 n-gram table by row-gather across 128 safetensors shards (`bisect` bounds as plain Python lists, `ExitStack` open/close per call — Windows mmap would commit whole shards). Bypasses the `Concatenate` weight converter that otherwise fuses a 38.1 GiB table into the load. |
+| `src/.../ple_offload.py` | Host-DRAM placement policy for the PLE table in eval/chat (`--ple-host-table`), guarded by the pin-budget cap. |
+| `src/.../host_bank.py` | `ExpertBank` tiered expert residence: VRAM LRU hot tier, int4 pinned host cold tier, page-lock hard-cap enforcement (refuse-without-allocating). |
+| `src/.../lora.py` | `ExpertLoRA` (rank-4/α-8 packed A/B over `gate_proj/up_proj/down_proj` of all 40 MoE layers, 230.7 M params), `attach` (patches `_old_forward` under accelerate hooks), `save_coadapt`/`load_coadapt`, `cosine_scale`, `chunked_ce` (chunked cross-entropy over 248,320-wide logits; `chunks=8` on 24 GiB). |
+| `scripts/calibrate.py` | Two-stage GPU calibration (collect → solve → refine), `_stream_ngram_table` wiring, `_load_model` shared by all real scripts. |
+| `scripts/bench_real.py` | Arm installation (hooks, tunings via `apply_tunings/load_tunings`), ppl/entropy/stance metrics, `--coadapt` load path. |
+| `scripts/run_eval_arm.py` | Single-arm runner: `--bench ppl`, `--verdict` gate (ppl ≤ 1.08×stock, h_mean ≥ 0.85, stance_cos ≤ 0.30), refuses without a suitable GPU (`--gpu-max-used-mib`). |
+| `scripts/train_coadapt.py` | D2 co-adaptation loop (see below). |
+| `scripts/chat.py` | Chat REPL over the stock or routed model. |
+
+## Calibration economics (why D2 exists)
+
+Closed-form observers reach decision_overlap **0.809** vs stock at 16,384
+collected tokens/layer (heldout 0.78–0.79; token count is the binding
+resource: 99 % of X variance sits in ~849 of 2048 dims). Economics of that
+gap: ~2.5 of 8 elected experts are wrong per token, mis-elect mass ≈ 0.0226
+of ≈ 0.105 dispatch → ≈ 3.69 excess nats/token vs a ≈ 0.077 nats ppl budget;
+a ppl gate needs ov ≳ 0.99, which is mutually exclusive with Luhmann
+electorality. Option **D2** therefore keeps committee40 routing fixed and
+co-adapts the *experts* to it instead of chasing the gate.
+
+## Co-adaptation run (D2)
+
+`scripts/train_coadapt.py` — arm `luhmann_v4_committee40`, trunk frozen,
+LoRA + observer poles co-trained (`lr_lora 1e-4`, `lr_obs 5e-6`, cosine,
+no aux loss, `seq_len 512`, `grad_accum 8`, checkpoints every 50 steps).
+Measured memory path on the 3090:
+
+- `USE_HUB_KERNELS=NO` (hub `fla` kernels JIT-fail on Windows).
+- n-gram table streamed (`ple_stream`), never fused.
+- `model.train()` + `activation_checkpointing_enable(use_reentrant=True)` +
+  `enable_input_require_grads()` — non-reentrant checkpointing pins
+  offloaded weights (~1.5 GiB/layer; forward died at 69 GiB).
+- placement `--gpu-budget 6 --ram-budget 48` (rest to `offload/` disk),
+  memory fraction 0.95, per-micro `empty_cache`,
+  `PYTORCH_CUDA_ALLOC_CONF=garbage_collection_threshold:0.6`.
+- steady state: peak 19,925 MiB, ~8.6–9.3 min/step, ~23 h for 150 steps.
+
+## Conventions
+
+- Tests: CPU-only (`conftest.py` pins `CUDA_VISIBLE_DEVICES=-1`), tiny
+  dims, no network; 172 tests.
+- Real scripts exit 2 rather than degrade silently (no CUDA, oversize
+  pins, missing metrics — verdicts fail closed).
+- Eval arms report ppl, `h_mean`, `stance_cos`, tok/s and a verdict table;
+  `reset_session()` between arms keeps comparisons paired.

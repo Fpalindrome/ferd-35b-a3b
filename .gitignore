@@ -10,3 +10,11 @@ build/
 offload/
 data/
 pairs_v*/
+
+# environments & strays
+.venv/
+venv/
+*.log
+.ipynb_checkpoints/
+/tmp/
+offload*/
