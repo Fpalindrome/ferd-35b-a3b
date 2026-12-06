@@ -192,12 +192,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         "~1.7 GiB of expert weights pinned per layer)")
     p.add_argument("--load", choices=("auto", "bf16"), default="auto")
     p.add_argument("--offload-dir", default="offload/")
-    p.add_argument("--gpu-budget", type=int, default=8, metavar="GiB",
-                   help="device_map resident-weights cap; measured at 10 "
-                        "GiB placement: steady-state (AdamW moments in) "
-                        "backward peak 21,994 MiB with 22,390 reserved, "
-                        "over the 21,500 gate and the 0.95 card cap; 8 "
-                        "puts peak ~20.0 GiB")
+    p.add_argument("--gpu-budget", type=int, default=6, metavar="GiB",
+                   help="device_map resident-weights cap; measured: 8 GiB "
+                        "placement peaks 21,547 MiB (over the 21,500 gate), "
+                        "6 GiB peaks 19,925 MiB with 1.5 GiB headroom at "
+                        "~9.3 min/step (smoke8)")
     p.add_argument("--ram-budget", type=int, default=48, metavar="GiB",
                    help="resident-weights cap; 48 is the bench-proven "
                         "placement (only the 40 GB ngram PLE table goes to "

@@ -210,11 +210,11 @@ Memory path on a 24 GiB card (all measured): the checkpoint's n-gram PLE table
 per forward (`src/ferd_35b_a3b/ple_stream.py`) instead of fused into one table;
 `USE_HUB_KERNELS=NO` (the hub fla kernels JIT-fail on Windows); activation
 checkpointing is reentrant (`use_reentrant=True` — non-reentrant pins offloaded
-weights and died at 69 GiB); `--gpu-budget 8` placement plus per-micro-batch
+weights and died at 69 GiB); `--gpu-budget 6` placement plus per-micro-batch
 `empty_cache` (768 MiB onloads fragment the pool). Smoke status: 3/3 steps,
-exit 0, loss 5.79 → 5.53 nats, peak 21,547 MiB — 47 MiB over the 21,500 smoke
-gate; `chunked_ce(chunks=8)` is the reserved trim before the 150-step run
-(~8.9 min/step ⇒ ~21–23 h).
+exit 0, loss 5.79 → 5.53 nats, peak 19,925 MiB at `--gpu-budget 6` +
+`chunked_ce(chunks=8)` (21,500 gate passes with 1.5 GiB headroom; ~9.3
+min/step ⇒ ~23 h for 150 steps).
 
 ## API
 
