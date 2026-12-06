@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import sys
 import time
@@ -31,6 +32,10 @@ _here = Path(__file__).resolve().parent
 for _p in (str(_here), str(_here.parent / "src")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
+
+# hub fla kernels JIT-fail on this Windows box; reference ops match all
+# prior calib/bench runs (the hub variants fell back anyway).
+os.environ.setdefault("USE_HUB_KERNELS", "NO")
 
 import run_eval_arm as ev
 from bench_real import apply_tunings, load_tunings
@@ -76,8 +81,11 @@ class CoadaptHarness:
                 irritation_in=self._irr.get(i - 1),
             )
             routed = ~route.skipped
+            # forward_layer takes the prior layer's irritation as a scalar
+            # (float(irritation_in)), so the chain carries no gradient here.
             self._irr[i] = (
-                route.irritation[routed] if bool(routed.any()) else None
+                float(route.irritation[routed].mean())
+                if bool(routed.any()) else None
             )
             return (logits, route.weights.to(logits.dtype), route.expert_idx)
         return hook
@@ -108,6 +116,53 @@ def _chunk_cycle(chunks: list[torch.Tensor], seed: int):
             yield chunks[o]
 
 
+def _mem_report() -> str:
+    """Host RAM/commit + CUDA usage, for diagnosing silent kills."""
+    import ctypes
+
+    class STAT(ctypes.Structure):
+        _fields_ = [("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+    s = STAT()
+    s.dwLength = ctypes.sizeof(STAT)
+    k32 = ctypes.windll.kernel32 if hasattr(ctypes, "windll") else None
+    if k32 is not None and k32.GlobalMemoryStatusEx(ctypes.byref(s)):
+        gib = 2 ** 30
+        phys = (s.ullAvailPhys / gib, s.ullTotalPhys / gib)
+        commit = (s.ullAvailPageFile / gib, s.ullTotalPageFile / gib)
+        cuda = ""
+        if torch.cuda.is_available():
+            free, total = torch.cuda.mem_get_info()
+            cuda = f" gpu {free >> 20}MiB free / {total >> 20}MiB"
+        return (f"mem: phys {phys[0]:.1f}/{phys[1]:.1f} GiB "
+                f"commit {commit[0]:.1f}/{commit[1]:.1f} GiB{cuda}")
+    return "mem: n/a"
+
+
+def _start_mem_thread(interval: float = 10.0):
+    import threading
+
+    def loop():
+        while True:
+            time.sleep(interval)
+            try:
+                print(_mem_report(), flush=True)
+            except Exception:
+                pass
+
+    t = threading.Thread(target=loop, daemon=True)
+    t.start()
+    return t
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="ferd-coadapt")
     p.add_argument("--model", default=DEFAULT_MODEL_ID)
@@ -125,13 +180,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--save-every", type=int, default=50)
     p.add_argument("--save-prefix", default="results/coadapt")
     p.add_argument("--offset-bytes", type=int, default=0)
-    p.add_argument("--no-grad-ckpt", action="store_true",
-                   help="disable activation checkpointing (fallback if the "
-                        "accelerate hooks fight it)")
+    p.add_argument("--grad-ckpt", action=argparse.BooleanOptionalAction,
+                   default=True,
+                   help="activation checkpointing; required under offload "
+                        "(grad-mode eval silently builds the full graph: "
+                        "~1.7 GiB of expert weights pinned per layer)")
     p.add_argument("--load", choices=("auto", "bf16"), default="auto")
     p.add_argument("--offload-dir", default="offload/")
     p.add_argument("--gpu-budget", type=int, default=18, metavar="GiB")
-    p.add_argument("--ram-budget", type=int, default=48, metavar="GiB")
+    p.add_argument("--ram-budget", type=int, default=48, metavar="GiB",
+                   help="resident-weights cap; 48 is the bench-proven "
+                        "placement (only the 40 GB ngram PLE table goes to "
+                        "disk) — lowering it pushes more layers into disk "
+                        "offload, whose meta placeholders break backward")
     p.add_argument("--trust-remote-code", action="store_true")
     p.add_argument("--seed", type=int, default=0)
     args = p.parse_args(argv)
@@ -142,6 +203,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
+    import faulthandler
+    faulthandler.enable()  # native access violations -> Python stack in stderr
     args = parse_args(argv)
     if not Path(args.observers).exists():
         print(f"ferd-coadapt: no calibrated observers at {args.observers}; "
@@ -165,10 +228,18 @@ def main(argv: list[str] | None = None) -> int:
 
     for p_ in model.parameters():
         p_.requires_grad_(False)
-    model.eval()
-    if not args.no_grad_ckpt:
-        model.gradient_checkpointing_enable(
-            gradient_checkpointing_kwargs={"use_reentrant": False})
+    # train mode: activation checkpointing only wraps layers while
+    # ``module.training`` is True; in eval mode the full autograd graph is
+    # kept and every offloaded layer's weights stay pinned on the GPU
+    # (~1.7 GiB/layer measured). dropout is 0.0 in this architecture.
+    model.train()
+    if args.grad_ckpt:
+        # reentrant: pass-1 runs the layer under no_grad. Non-reentrant keeps
+        # the autograd graph's saved tensors alive, which pins every
+        # offloaded layer's freshly onloaded weights on the GPU
+        # (~1.5 GiB/layer measured; fwd died at 69 GiB on this 24 GiB card).
+        model.activation_checkpointing_enable(
+            activation_checkpointing_kwargs={"use_reentrant": True})
         model.enable_input_require_grads()
     if torch.cuda.is_available():
         torch.cuda.set_per_process_memory_fraction(0.89)
@@ -176,6 +247,17 @@ def main(argv: list[str] | None = None) -> int:
     router = LuhmannRouter(cfg)
     load_observers(args.observers, router)
     router.to(dev)
+    # Observer co-tuning touches only the pole matrices, exactly what the
+    # closed-form calibration fits; W_q/W_id are 335M of the pack's 407M
+    # parameters and freezing them keeps ~5 GiB of optimizer state (plus its
+    # WDDM commit mirror) off a 24 GB card mid-backprop.
+    obs_trainable: list[torch.Parameter] = []
+    for p_ in router.parameters():
+        p_.requires_grad_(False)
+    for pack in router.packs:
+        pack.a_pos.requires_grad_(True)
+        pack.a_neg.requires_grad_(True)
+        obs_trainable += [pack.a_pos, pack.a_neg]
     lora = ExpertLoRA(cfg, rank=args.lora_rank, alpha=args.lora_alpha)
     lora.to(dev)
     lora.attach(layers)
@@ -183,9 +265,8 @@ def main(argv: list[str] | None = None) -> int:
     opt = torch.optim.AdamW([
         {"params": list(lora.parameters()), "lr": args.lr_lora,
          "name": "lora"},
-        {"params": [p_ for p_ in router.parameters() if p_.requires_grad],
-         "lr": args.lr_obs, "name": "obs"},
-    ])
+        {"params": obs_trainable, "lr": args.lr_obs, "name": "obs"},
+    ], foreach=False)  # foreach keeps 2x transient buffers; no headroom here
 
     text = Path(args.corpus_file).read_text(encoding="utf-8")
     raw = text.encode("utf-8")[args.offset_bytes:].decode("utf-8", "ignore")
@@ -206,6 +287,8 @@ def main(argv: list[str] | None = None) -> int:
     torch.manual_seed(args.seed)
     stream = _chunk_cycle(chunks, args.seed)
     t0 = time.monotonic()
+    _start_mem_thread()
+    print(_mem_report(), flush=True)
     losses: list[float] = []
     print(f"ferd-coadapt: {sum(p_.numel() for p_ in lora.parameters())} lora "
           f"params, {sum(p_.numel() for p_ in router.parameters())} obs "
@@ -237,9 +320,17 @@ def main(argv: list[str] | None = None) -> int:
                 cp = f"{args.save_prefix}_step{step}.safetensors"
                 save_coadapt(cp, lora, router, step)
                 print(f"  saved {cp}", flush=True)
+    except BaseException:
+        import traceback
+        traceback.print_exc()
+        sys.stderr.flush()
+        raise
     finally:
         for h in handles:
-            h.remove()
+            try:
+                h.remove()
+            except Exception:
+                pass
     wall = time.monotonic() - t0
     peak_mib = ((torch.cuda.max_memory_allocated() if torch.cuda.is_available()
                  else 0) >> 20)

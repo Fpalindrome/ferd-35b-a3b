@@ -19,11 +19,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import warnings
 from pathlib import Path
 
 import torch
+
+# hub fla kernels JIT-fail on this Windows box; the reference ops are what
+# produced every calib/bench number so far (kernels were previously falling
+# back to them anyway with a FutureWarning).
+os.environ.setdefault("USE_HUB_KERNELS", "NO")
 
 # Script-mode bootstrap: ``python scripts/calibrate.py`` must find the package
 # from a bare checkout even when it is not pip-installed (same as
@@ -102,6 +108,32 @@ def _refuse(message: str) -> int:
     return 2
 
 
+def _stream_ngram_table(model_id: str) -> None:
+    """Swap Qwen4's n-gram PLE lookup for the sharded-streaming module.
+
+    The checkpoint stores the ~38 GiB table as 128 safetensors shards and
+    transformers fuses them with ``torch.cat`` during ``from_pretrained``;
+    the shard list + fused copy exceed the host commit charge and the loader
+    dies (native AV in accelerate's offload ``__getitem__``). The table is a
+    frozen row lookup, so the patched module gathers rows from the shard
+    files per forward instead — numerically identical, constant memory.
+    """
+    from ferd_35b_a3b.ple_stream import load_ngram_index, patch_ngram_streaming
+
+    index, weight_dir = load_ngram_index(model_id)
+    if index is None or not any(
+        ".ngram_embedding.shard_" in k for k in index.get("weight_map", {})
+    ):
+        return
+    from transformers.models.qwen4_moe.modeling_qwen4_moe import (
+        Qwen4MoeTextNGramEmbedding,
+    )
+
+    patch_ngram_streaming(Qwen4MoeTextNGramEmbedding, index, weight_dir)
+    n = sum(1 for k in index["weight_map"] if ".ngram_embedding.shard_" in k)
+    print(f"ple: ngram table streamed from {n} shards ({weight_dir})")
+
+
 def _load_model(args: argparse.Namespace):
     """Tokenizer + checkpoint for the real path, placed per ``--load``.
 
@@ -113,20 +145,26 @@ def _load_model(args: argparse.Namespace):
     """
     from transformers import AutoModelForCausalLM, AutoTokenizer  # GPU path only
 
+    _stream_ngram_table(args.model)
     tokenizer = AutoTokenizer.from_pretrained(args.model,
                                               trust_remote_code=args.trust_remote_code)
     if args.load == "bf16":
-        model = AutoModelForCausalLM.from_pretrained(args.model,
-                                                     dtype=torch.bfloat16)
-        model.to("cuda")
+        with torch.no_grad():  # the ~95 GiB sharded ngram PLE table is fused
+            model = AutoModelForCausalLM.from_pretrained(args.model,
+                                                         dtype=torch.bfloat16)
+            model.to("cuda")
     else:
-        model = AutoModelForCausalLM.from_pretrained(
-            args.model,
-            dtype=torch.bfloat16,
-            device_map="auto",
-            max_memory={0: f"{args.gpu_budget}GiB", "cpu": f"{args.ram_budget}GiB"},
-            offload_folder=args.offload_dir,
-        )
+        # no_grad for the load: the sharded ngram table is fused with cat()
+        # across ~130 checkpoint shards; under autograd every shard tensor is
+        # saved for backward and pins >100 GiB of commit (Windows AV / 1455).
+        with torch.no_grad():
+            model = AutoModelForCausalLM.from_pretrained(
+                args.model,
+                dtype=torch.bfloat16,
+                device_map="auto",
+                max_memory={0: f"{args.gpu_budget}GiB", "cpu": f"{args.ram_budget}GiB"},
+                offload_folder=args.offload_dir,
+            )
     return tokenizer, model.eval()
 
 

@@ -135,6 +135,26 @@ def test_attach_delta_matches_manual_reference():
         assert torch.allclose(ly(x, idx, w), ref, atol=1e-5)
 
 
+def test_attach_accepts_batched_route_shapes():
+    # The arm hooks hand experts a [1, N, k] route; the block reshapes rows
+    # to [N, H], so both ranks must dispatch identically (smoke regression).
+    cfg = _tiny_cfg()
+    l2 = [FakeSparseLayer(cfg.hidden_size, cfg.num_experts,
+                          cfg.moe_intermediate_size)
+          for _ in range(cfg.num_hidden_layers)]
+    l1 = [FakeSparseLayer(cfg.hidden_size, cfg.num_experts,
+                          cfg.moe_intermediate_size)
+          for _ in range(cfg.num_hidden_layers)]
+    for a, b in zip(l1, l2):
+        b.mlp.experts.load_state_dict(a.mlp.experts.state_dict())
+    x, idx, w = _batch(cfg)
+    ExpertLoRA(cfg, rank=4, alpha=8.0).attach(l1)
+    ExpertLoRA(cfg, rank=4, alpha=8.0).attach(l2)
+    got2 = l2[0](x, idx, w)
+    got3 = l1[0](x, idx.unsqueeze(0), w.unsqueeze(0))
+    assert torch.allclose(got2, got3, atol=1e-6)
+
+
 def test_attach_grads_reach_lora_not_base():
     cfg = _tiny_cfg()
     layers = [FakeSparseLayer(cfg.hidden_size, cfg.num_experts,

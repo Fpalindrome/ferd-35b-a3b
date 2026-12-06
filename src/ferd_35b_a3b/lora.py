@@ -59,9 +59,12 @@ class ExpertLoRA(nn.Module):
     def attach(self, layers) -> list:
         """Swap each ``layer.mlp.experts`` forward for the +delta version.
 
-        Returns ``[(experts_module, original_forward), ...]`` for callers that
-        want to restore. Raises if any layer lacks the packed expert
-        parameters — a dense-MLP layer cannot host expert LoRA.
+        Under ``device_map`` offload the module's ``forward`` is accelerate's
+        hook wrapper, whose ``_old_forward`` is what materializes the offloaded
+        weights — so the patch goes in at ``_old_forward`` and keeps the hook
+        chain intact. Returns ``[(experts_module, attr, original), ...]`` for
+        callers that want to restore. Raises if any layer lacks the packed
+        expert parameters — a dense-MLP layer cannot host expert LoRA.
         """
         handles = []
         for li, layer in enumerate(layers):
@@ -73,13 +76,23 @@ class ExpertLoRA(nn.Module):
                 raise ValueError(
                     f"decoder layer {li} exposes no packed .mlp.experts "
                     "gate_up_proj/down_proj; cannot attach expert LoRA")
-            handles.append((experts, experts.forward))
-            experts.forward = _patched_forward(self, experts, li)
+            attr = "_old_forward" if hasattr(experts, "_old_forward") \
+                else "forward"
+            handles.append((experts, attr, getattr(experts, attr)))
+            setattr(experts, attr, _patched_forward(self, experts, li))
         return handles
 
 
 def _patched_forward(lora: ExpertLoRA, experts: nn.Module, li: int):
     def forward(hidden_states, top_k_index, top_k_weights):
+        # The arm hooks replace the gate output with the committee's
+        # ``[B, T, k]`` route; the sparse block calls experts on reshaped
+        # ``[B*T, H]`` rows, so accept either rank (the stock kernel experts
+        # implementation flattened it the same way).
+        if top_k_index.dim() == 3:
+            top_k_index = top_k_index.reshape(-1, top_k_index.shape[-1])
+        if top_k_weights.dim() == 3:
+            top_k_weights = top_k_weights.reshape(-1, top_k_weights.shape[-1])
         final = torch.zeros_like(hidden_states)
         with torch.no_grad():
             mask = F.one_hot(top_k_index,
