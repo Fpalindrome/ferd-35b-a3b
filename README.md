@@ -190,6 +190,32 @@ the tier adds host memory; a `PATH` safetensors table overrides them; default
 `ple_mode: "off"`, i.e. the table stays on the device),
 `--no-thinking`, `--max-new-tokens`.
 
+## Expert co-adaptation (D2)
+
+The V4 committee routes at ov ≈ 0.81 vs stock — too far for a ppl gate to pass
+without changing the experts it elects. D2 keeps the routing fixed and co-adapts
+the routed experts to it: rank-4/α-8 LoRA on `gate_proj`/`up_proj`/`down_proj`
+across all 40 MoE layers (230.7 M params), trunk frozen, observers fine-tuned
+poles-only at 5e-6 (LoRA lr 1e-4, cosine, no aux loss).
+
+```
+python scripts/train_coadapt.py --corpus-file data/calib_corpus.txt --trust-remote-code
+# --smoke = 3 steps; checkpoints -> results/coadapt_step{50,100,150}.safetensors
+python scripts/run_eval_arm.py --arm luhmann_v4_committee40 --bench ppl --verdict \
+    --coadapt results/coadapt_step150.safetensors
+```
+
+Memory path on a 24 GiB card (all measured): the checkpoint's n-gram PLE table
+(128 shards, 160,003,584 × 128 bf16 = 38.1 GiB) is **streamed** from the shards
+per forward (`src/ferd_35b_a3b/ple_stream.py`) instead of fused into one table;
+`USE_HUB_KERNELS=NO` (the hub fla kernels JIT-fail on Windows); activation
+checkpointing is reentrant (`use_reentrant=True` — non-reentrant pins offloaded
+weights and died at 69 GiB); `--gpu-budget 8` placement plus per-micro-batch
+`empty_cache` (768 MiB onloads fragment the pool). Smoke status: 3/3 steps,
+exit 0, loss 5.79 → 5.53 nats, peak 21,547 MiB — 47 MiB over the 21,500 smoke
+gate; `chunked_ce(chunks=8)` is the reserved trim before the 150-step run
+(~8.9 min/step ⇒ ~21–23 h).
+
 ## API
 
 ```python

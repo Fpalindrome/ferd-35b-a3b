@@ -36,6 +36,11 @@ for _p in (str(_here), str(_here.parent / "src")):
 # hub fla kernels JIT-fail on this Windows box; reference ops match all
 # prior calib/bench runs (the hub variants fell back anyway).
 os.environ.setdefault("USE_HUB_KERNELS", "NO")
+# large per-layer onloads (1 GiB blocks) fragment the pool; the GC threshold
+# lets the allocator reclaim cached segments instead of dying on contiguous
+# requests (expandable_segments is unsupported on Windows).
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF",
+                      "garbage_collection_threshold:0.6")
 
 import run_eval_arm as ev
 from bench_real import apply_tunings, load_tunings
@@ -187,11 +192,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         "~1.7 GiB of expert weights pinned per layer)")
     p.add_argument("--load", choices=("auto", "bf16"), default="auto")
     p.add_argument("--offload-dir", default="offload/")
-    p.add_argument("--gpu-budget", type=int, default=15, metavar="GiB",
-                   help="device_map resident-weights cap; measured: 18 GiB "
-                        "placement plus router, LoRA, chunked CE and "
-                        "checkpoint recompute overruns the 0.89 card cap in "
-                        "backward; 15 leaves headroom")
+    p.add_argument("--gpu-budget", type=int, default=8, metavar="GiB",
+                   help="device_map resident-weights cap; measured at 10 "
+                        "GiB placement: steady-state (AdamW moments in) "
+                        "backward peak 21,994 MiB with 22,390 reserved, "
+                        "over the 21,500 gate and the 0.95 card cap; 8 "
+                        "puts peak ~20.0 GiB")
     p.add_argument("--ram-budget", type=int, default=48, metavar="GiB",
                    help="resident-weights cap; 48 is the bench-proven "
                         "placement (only the 40 GB ngram PLE table goes to "
@@ -246,7 +252,8 @@ def main(argv: list[str] | None = None) -> int:
             activation_checkpointing_kwargs={"use_reentrant": True})
         model.enable_input_require_grads()
     if torch.cuda.is_available():
-        torch.cuda.set_per_process_memory_fraction(0.89)
+        # card is ours for the run; leave ~1.2 GiB for driver/WDDM overhead
+        torch.cuda.set_per_process_memory_fraction(0.95)
 
     router = LuhmannRouter(cfg)
     load_observers(args.observers, router)
@@ -302,7 +309,13 @@ def main(argv: list[str] | None = None) -> int:
             opt.zero_grad(set_to_none=True)
             router.reset_session()
             micro = 0.0
-            for _ in range(args.grad_accum):
+            for m_ in range(args.grad_accum):
+                if m_ and torch.cuda.is_available():
+                    # 768 MiB offload onloads interleave with the backward
+                    # working set and fragment the pool; step 2 of the smoke
+                    # died on a contiguous request with 1.4 GiB free but
+                    # split. Reset cached segments between micros.
+                    torch.cuda.empty_cache()
                 x = next(stream).unsqueeze(0).to(dev)
                 out = model(x)
                 loss, _ = chunked_ce(out.logits, x, chunks=4)
@@ -324,6 +337,10 @@ def main(argv: list[str] | None = None) -> int:
                 cp = f"{args.save_prefix}_step{step}.safetensors"
                 save_coadapt(cp, lora, router, step)
                 print(f"  saved {cp}", flush=True)
+    except torch.OutOfMemoryError:
+        # allocator's own view: segment pools and live blocks by size class
+        print(torch.cuda.memory_summary(), flush=True)
+        raise
     except BaseException:
         import traceback
         traceback.print_exc()
