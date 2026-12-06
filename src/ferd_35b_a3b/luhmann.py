@@ -381,7 +381,10 @@ class LuhmannObserverPack(nn.Module):
         if n == 0:
             return                                  # fully silent grid selects nothing
         counts = torch.bincount(expert_idx.reshape(-1), minlength=self.cfg.num_experts)
-        self.ema_win.mul_(self.cfg.ema_win_decay).add_(counts.to(self.ema_win.dtype) / n)
+        # out-of-place: stage A read ema_win under grad; keep its saved
+        # version intact (see observe_update).
+        self.ema_win = self.ema_win.mul(self.cfg.ema_win_decay).add(
+            counts.to(self.ema_win.dtype) / n)
 
     @torch.no_grad()
     def observe_update(self, votes: torch.Tensor) -> None:
@@ -403,7 +406,11 @@ class LuhmannObserverPack(nn.Module):
         flat = votes.reshape(-1, self.cfg.num_experts).to(self.rel_mem.dtype)
         m = flat.T @ flat
         m = (m + m.T) / 2
-        self.rel_mem.mul_(self.cfg.gamma_rel).add_(m, alpha=self.cfg.eta_rel)
+        # out-of-place: stage A's affinity matmul saved the previous
+        # rel_mem for backward; an in-place write bumps its version and
+        # breaks training backward / checkpoint recompute.
+        self.rel_mem = self.rel_mem.mul(self.cfg.gamma_rel).add(
+            m, alpha=self.cfg.eta_rel)
 
     @torch.no_grad()
     def reset_session(self) -> None:

@@ -54,3 +54,19 @@ def test_stock_router_requires_stock_probs(tiny_cfg):
     x = torch.randn(1, 2, tiny_cfg.hidden_size)
     with pytest.raises(ValueError, match="stock_router requires stock_probs"):
         router.forward_layer(0, x)
+
+def test_backward_survives_streaming_buffer_updates(tiny_cfg):
+    # D2 co-adaptation: stage A runs with grad, then the same routing pass
+    # folds selections into ema_win and votes into rel_mem. In-place buffer
+    # updates bump the version counters of tensors already saved for
+    # backward, so the backward (and any checkpoint recompute) dies with a
+    # version-mismatch RuntimeError.
+    tiny_cfg.eta_affinity = 0.1
+    pack = LuhmannObserverPack(tiny_cfg)
+    x = torch.randn(1, 3, tiny_cfg.hidden_size, requires_grad=True)
+    d = pack.clarity(x)
+    s = pack.stage_a_scores(d)
+    pack.update_ema_win(torch.randint(0, tiny_cfg.num_experts, (3, 2)))
+    pack.observe_update(torch.softmax(d.detach(), dim=-1))
+    s.sum().backward()
+    assert x.grad is not None and torch.isfinite(x.grad).all()

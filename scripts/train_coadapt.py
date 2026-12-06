@@ -187,7 +187,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         "~1.7 GiB of expert weights pinned per layer)")
     p.add_argument("--load", choices=("auto", "bf16"), default="auto")
     p.add_argument("--offload-dir", default="offload/")
-    p.add_argument("--gpu-budget", type=int, default=18, metavar="GiB")
+    p.add_argument("--gpu-budget", type=int, default=15, metavar="GiB",
+                   help="device_map resident-weights cap; measured: 18 GiB "
+                        "placement plus router, LoRA, chunked CE and "
+                        "checkpoint recompute overruns the 0.89 card cap in "
+                        "backward; 15 leaves headroom")
     p.add_argument("--ram-budget", type=int, default=48, metavar="GiB",
                    help="resident-weights cap; 48 is the bench-proven "
                         "placement (only the 40 GB ngram PLE table goes to "
