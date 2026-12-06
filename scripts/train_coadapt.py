@@ -318,7 +318,7 @@ def main(argv: list[str] | None = None) -> int:
                     torch.cuda.empty_cache()
                 x = next(stream).unsqueeze(0).to(dev)
                 out = model(x)
-                loss, _ = chunked_ce(out.logits, x, chunks=4)
+                loss, _ = chunked_ce(out.logits, x, chunks=8)
                 (loss / args.grad_accum).backward()
                 micro += float(loss)
             micro /= args.grad_accum
