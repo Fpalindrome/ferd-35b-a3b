@@ -46,11 +46,42 @@ import run_eval_arm as ev
 from bench_real import apply_tunings, load_tunings
 from calibrate import _decoder_layers, _load_model
 from ferd_35b_a3b.config import DEFAULT_MODEL_ID, FerdConfig
-from ferd_35b_a3b.lora import ExpertLoRA, chunked_ce, cosine_scale, save_coadapt
+from ferd_35b_a3b.lora import (ExpertLoRA, chunked_ce, cosine_scale,
+                               load_coadapt, save_coadapt)
 from ferd_35b_a3b.luhmann import LuhmannRouter
 from ferd_35b_a3b.ridge import load_observers
 
 TRAIN_ARM = "luhmann_v4_committee40"
+
+
+def _make_router(cfg: FerdConfig, observers_path: str | None,
+                 device: torch.device) -> LuhmannRouter:
+    """Build the router for the training regime, pinned to **eval** mode.
+
+    Round-2 ruling: training must score through exactly the router state the
+    ladder scores, and a micro-batch must not mutate the memory hierarchy it
+    is fitting. Audit correction: ``forward_layer`` writes ``rel_mem``/
+    ``ema_win`` in *both* modes (only the Senate feed is training-gated), so
+    the eval pin alone does not freeze them; ``session_memory = False``
+    does. The pin also keeps the Senate's ``_last_rep`` autograd graph from
+    being captured. Poles keep their gradient path either way.
+    """
+    router = LuhmannRouter(cfg)
+    if observers_path is not None:
+        load_observers(observers_path, router)
+    router.to(device)
+    # Observer co-tuning touches only the pole matrices, exactly what the
+    # closed-form calibration fits; W_q/W_id are 335M of the pack's 407M
+    # parameters and freezing them keeps ~5 GiB of optimizer state (plus its
+    # WDDM commit mirror) off a 24 GB card mid-backprop.
+    for p_ in router.parameters():
+        p_.requires_grad_(False)
+    for pack in router.packs:
+        pack.a_pos.requires_grad_(True)
+        pack.a_neg.requires_grad_(True)
+    router.eval()
+    router.session_memory = False
+    return router
 
 
 class CoadaptHarness:
@@ -68,6 +99,21 @@ class CoadaptHarness:
         self.router = router
         self._x: torch.Tensor | None = None
         self._irr: dict[int, torch.Tensor | None] = {}
+        # ladder-comparable health metrics, same accumulation as the bench
+        # ArmHarness (mean entropy of the routed weight rows, mean off-diag
+        # stance cosine of the pack's active poles).
+        self._ent_sum = self._stance_sum = 0.0
+        self._stat_n = 0
+
+    def pop_metrics(self) -> dict:
+        if not self._stat_n:
+            return {"h_mean": 0.0, "stance_cos": 1.0, "stat_n": 0}
+        out = {"h_mean": self._ent_sum / self._stat_n,
+               "stance_cos": self._stance_sum / self._stat_n,
+               "stat_n": self._stat_n}
+        self._ent_sum = self._stance_sum = 0.0
+        self._stat_n = 0
+        return out
 
     def pre_hook(self, i: int):
         def hook(_mod, inputs):
@@ -92,6 +138,14 @@ class CoadaptHarness:
                 float(route.irritation[routed].mean())
                 if bool(routed.any()) else None
             )
+            with torch.no_grad():
+                scored_w = route.weights[routed]
+                scored_idx = route.expert_idx[routed]
+                if scored_w.numel():
+                    self._ent_sum += ev._mean_entropy(scored_w)
+                    self._stance_sum += ev._mean_stance_cos(
+                        self.router.packs[i], scored_idx)
+                    self._stat_n += 1
             return (logits, route.weights.to(logits.dtype), route.expert_idx)
         return hook
 
@@ -184,6 +238,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--lora-alpha", type=float, default=8.0)
     p.add_argument("--save-every", type=int, default=50)
     p.add_argument("--save-prefix", default="results/coadapt")
+    p.add_argument("--resume-coadapt", default=None, metavar="PATH",
+                   help="warm-start LoRA deltas + observer poles from a "
+                        "save_coadapt checkpoint (round 2 chains from the "
+                        "round-1 step-150 file)")
+    p.add_argument("--step-offset", type=int, default=0,
+                   help="label/save global steps as step_offset+step so a "
+                        "resumed phase's checkpoints keep unique names "
+                        "(coadapt_r2_step225/300)")
     p.add_argument("--offset-bytes", type=int, default=0)
     p.add_argument("--grad-ckpt", action=argparse.BooleanOptionalAction,
                    default=True,
@@ -254,23 +316,26 @@ def main(argv: list[str] | None = None) -> int:
         # card is ours for the run; leave ~1.2 GiB for driver/WDDM overhead
         torch.cuda.set_per_process_memory_fraction(0.95)
 
-    router = LuhmannRouter(cfg)
-    load_observers(args.observers, router)
-    router.to(dev)
-    # Observer co-tuning touches only the pole matrices, exactly what the
-    # closed-form calibration fits; W_q/W_id are 335M of the pack's 407M
-    # parameters and freezing them keeps ~5 GiB of optimizer state (plus its
-    # WDDM commit mirror) off a 24 GB card mid-backprop.
+    router = _make_router(cfg, args.observers, dev)
     obs_trainable: list[torch.Parameter] = []
-    for p_ in router.parameters():
-        p_.requires_grad_(False)
     for pack in router.packs:
-        pack.a_pos.requires_grad_(True)
-        pack.a_neg.requires_grad_(True)
         obs_trainable += [pack.a_pos, pack.a_neg]
     lora = ExpertLoRA(cfg, rank=args.lora_rank, alpha=args.lora_alpha)
     lora.to(dev)
     lora.attach(layers)
+    step0 = args.step_offset
+    if args.resume_coadapt:
+        # warm start: LoRA deltas + fitted poles from the previous round;
+        # copy_ into the existing parameters keeps grad flags and optimizer
+        # identity intact.
+        if not Path(args.resume_coadapt).exists():
+            print(f"ferd-coadapt: no resume checkpoint at "
+                  f"{args.resume_coadapt}", file=sys.stderr)
+            return 2
+        resumed = load_coadapt(args.resume_coadapt, lora, router, layers)
+        step0 = max(step0, resumed)
+        print(f"ferd-coadapt: warm-started from {args.resume_coadapt} "
+              f"(step {resumed})", flush=True)
 
     opt = torch.optim.AdamW([
         {"params": list(lora.parameters()), "lr": args.lr_lora,
@@ -329,12 +394,17 @@ def main(argv: list[str] | None = None) -> int:
             opt.step()
             peak = (torch.cuda.max_memory_allocated()
                     if torch.cuda.is_available() else 0)
-            print(f"step {step}/{args.steps} loss {micro:.4f} "
+            gstep = step0 + step
+            print(f"step {gstep}/{step0 + args.steps} loss {micro:.4f} "
                   f"lr_lora {opt.param_groups[0]['lr']:.2e} "
                   f"peak_mib {peak >> 20}", flush=True)
             if step % args.save_every == 0:
-                cp = f"{args.save_prefix}_step{step}.safetensors"
-                save_coadapt(cp, lora, router, step)
+                m = harness.pop_metrics()
+                print(f"  health h_mean {m['h_mean']:.4f} "
+                      f"stance_cos {m['stance_cos']:.4f} "
+                      f"(over {m['stat_n']} layer-scores)", flush=True)
+                cp = f"{args.save_prefix}_step{gstep}.safetensors"
+                save_coadapt(cp, lora, router, gstep)
                 print(f"  saved {cp}", flush=True)
     except torch.OutOfMemoryError:
         # allocator's own view: segment pools and live blocks by size class

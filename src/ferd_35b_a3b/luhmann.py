@@ -556,7 +556,8 @@ class LuhmannRouter(nn.Module):
     irritation. Each routed token's committee is then written back to that
     layer's memories — ``ema_win`` (win-rate prior) and ``rel_mem`` (alliance
     memory) — which is what makes the next forward pass a different observer.
-    With ``cfg.stock_router`` the observer stack is bypassed entirely and the
+    Set ``session_memory = False`` to score without those writes (the regime
+    co-adaptation trains in). With ``cfg.stock_router`` the observer stack is bypassed entirely and the
     layer replays the native top-``top_k`` routing bit-exactly — no gate, no
     screen, no election, no memory updates. :meth:`reset_session` restores every
     pack's session memory and zeroes the silence counters.
@@ -577,6 +578,12 @@ class LuhmannRouter(nn.Module):
         self.senate = CompetenceSenate(cfg)
         self._silence_skips = 0
         self._routed_tokens = 0
+        # Session-memory writes (``observe_update``/``update_ema_win``) fire
+        # in train *and* eval forwards — the eval write-back is the chat
+        # memory contract. Co-adaptation training scores with them frozen
+        # (``LuhmannRouter.session_memory = False``) so a micro-batch never
+        # mutates the hierarchy it is fitting; see train_coadapt._make_router.
+        self.session_memory = True
 
     def lambda_repulsion(
         self,
@@ -686,9 +693,10 @@ class LuhmannRouter(nn.Module):
         # memory. Each routed committee becomes one vote row over all E experts,
         # so observe_update's outer products strengthen co-dispatched pairs.
         sel = res.expert_idx[~skipped]                       # [n_routed, k]
-        votes = F.one_hot(sel, self.cfg.num_experts).sum(dim=1).float()
-        pack.observe_update(votes)
-        pack.update_ema_win(sel)
+        if self.session_memory:
+            votes = F.one_hot(sel, self.cfg.num_experts).sum(dim=1).float()
+            pack.observe_update(votes)
+            pack.update_ema_win(sel)
         return LayerRoute(res.expert_idx, weights, skipped, res.entropy)
 
     def senate_loss(self) -> torch.Tensor | None:
