@@ -157,7 +157,7 @@ of the above.
 
 - [Architecture](docs/architecture.md) — routing pipeline, module map,
   calibration economics, D2 memory path, conventions
-- [Design spec](docs/superpowers/specs/2026-12-04-ferd-35b-a3b-v4-luhmann-moe-spec.md) — V4 HGL-PPV as specified
+- [Design spec](docs/superpowers/specs/2026-12-04-ferd-35b-a3b-v4-luhmann-moe-spec.md) — V4 Second-Order Committee Routing (`ferd-35b-a3b`) as specified
 - [Implementation plan](docs/superpowers/plans/2026-12-04-ferd-35b-a3b-v4-luhmann-moe.md) — the 14 tasks that built it
 - [Base checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B) — used as-is (bf16)
 

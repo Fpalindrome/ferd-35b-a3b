@@ -67,6 +67,15 @@ ARMS: dict[str, dict] = {
     "luhmann_v4_silent_gate": {"resonance_threshold": 0.05},
     "luhmann_first_order": {"local_candidates": 8},
     "random8": {"expert_selection": "random"},
+    "luhmann_v5_first_order": {
+        "compact_observers": True,
+        "rank_identity": 64,
+        "observer_dim": 64,
+        "local_candidates": 8,
+        "nonlinear_distinction": True,
+        "selection_temperature": 1.0,
+        "normalize_memory_updates": True,
+    },
     "luhmann_v5_blindspot": {
         "selection_temperature": 1.0,
         "blind_spot_omp": True,

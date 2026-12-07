@@ -1,8 +1,8 @@
-# FERD 35B-A3B — V4 Luhmannian MoE (HGL-PPV) Implementation Plan
+# FERD 35B-A3B — V4 Second-Order Committee Routing (`ferd-35b-a3b`) Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Clean PyTorch repo implementing the V4 Complete Luhmannian MoE (HGL-PPV) router, ridge calibration, three-tier memory hierarchy, atomic eval ladder, and streaming chat CLI for `Qwen/Qwen4-35B-A3B`.
+**Goal:** Clean PyTorch repo implementing the V4 Second-Order Committee Routing (`ferd-35b-a3b`) router, ridge calibration, three-tier memory hierarchy, atomic eval ladder, and streaming chat CLI for `Qwen/Qwen4-35B-A3B`.
 
 **Architecture:** One config dataclass pinned to HF `qwen4_moe` constants; a per-layer `LuhmannObserverPack` (dual-pole distinction clarity, silence gate, Stage A screening, Stage B1 peer election) orchestrated by `LuhmannRouter` with a training-only `CompetenceSenate`; host-pinned int4 + VRAM LRU + anchor tiers; closed-form ridge calibration; thin CLIs over testable pure functions.
 

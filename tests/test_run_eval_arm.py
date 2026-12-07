@@ -8,6 +8,7 @@ def test_arms_registry_exact():
         "luhmann_v4_silent_gate",
         "luhmann_first_order",
         "random8",
+        "luhmann_v5_first_order",
         "luhmann_v5_blindspot",
         "luhmann_v5_autopoietic",
     }

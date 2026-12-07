@@ -565,3 +565,35 @@ def test_eval_ladder_dry_run_v5_autopoietic_arm_passes_verdict(tmp_path):
     ])
     assert rc == 0
     assert (tmp_path / "luhmann_v5_autopoietic.json").is_file()
+
+
+def test_v5_first_order_and_blindspot_load_autopoietic_coadapt(tmp_path):
+    cfg_auto = _v5_tiny_cfg()
+    r_auto = LuhmannRouter(cfg_auto)
+    lora_auto = ExpertLoRA(cfg_auto, rank=2, alpha=4.0)
+    with torch.no_grad():
+        r_auto.packs[0].a_pos.normal_(0, 0.2)
+        lora_auto.B_d.normal_(0, 0.1)
+    ckpt = tmp_path / "coadapt_v5_step150.safetensors"
+    save_coadapt(ckpt, lora_auto, r_auto, step=150)
+
+    for arm in ("luhmann_v5_first_order", "luhmann_v5_blindspot"):
+        cfg = FerdConfig(
+            num_hidden_layers=cfg_auto.num_hidden_layers,
+            num_experts=cfg_auto.num_experts,
+            hidden_size=cfg_auto.hidden_size,
+            moe_intermediate_size=cfg_auto.moe_intermediate_size,
+            rank_identity=cfg_auto.rank_identity,
+            observer_dim=cfg_auto.observer_dim,
+            local_candidates=cfg_auto.local_candidates,
+            top_k=cfg_auto.top_k,
+        )
+        ev._apply_overrides(cfg, ev.ARMS[arm])
+        cfg.compact_observers = True
+        cfg.rank_identity = cfg_auto.rank_identity
+        cfg.observer_dim = cfg_auto.observer_dim
+        r2 = LuhmannRouter(cfg)
+        l2 = ExpertLoRA(cfg, rank=2, alpha=4.0)
+        assert load_coadapt(ckpt, l2, r2, layers=[], attach=False) == 150
+        assert torch.equal(r2.packs[0].a_pos, r_auto.packs[0].a_pos)
+        assert torch.equal(l2.B_d, lora_auto.B_d)

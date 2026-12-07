@@ -1,4 +1,4 @@
-# FERD 35B-A3B — V4 Complete Luhmannian MoE (HGL-PPV) — Locked Spec
+# FERD 35B-A3B — V4 Second-Order Committee Routing (`ferd-35b-a3b`) — Locked Spec
 
 Target backbone: `Qwen/Qwen4-35B-A3B` (config.json verified 2026-12-04, transformers `qwen4_moe`).
 Repository: `C:\Users\fredn\Documents\GitHub\ferd-35b-a3b` (clean, initial commit).

@@ -351,6 +351,24 @@ def main(argv: list[str] | None = None) -> int:
     ev._apply_overrides(cfg, ev.ARMS[arm])
     if tunings is not None:
         apply_tunings(cfg, arm, tunings)
+    # Auto-detect compact V5 observer files (no W_q.weight) so arms like
+    # luhmann_v5_blindspot can score compact V5 observer/coadapt checkpoints
+    # seamlessly alongside V4 checkpoints.
+    if arm != "stock_top8" and not cfg.compact_observers:
+        from safetensors import safe_open
+        obs_file = Path(args.observers)
+        if obs_file.is_dir():
+            obs_file = obs_file / "observers.safetensors"
+        if obs_file.is_file() and obs_file.stat().st_size > 0:
+            with safe_open(str(obs_file), framework="pt") as sf:
+                keys = set(sf.keys())
+                if "L0.a_pos" in keys and "L0.W_q.weight" not in keys:
+                    cfg.compact_observers = True
+                    cfg.nonlinear_distinction = True
+                    if "L0.struct_e" in keys:
+                        ri = int(sf.get_slice("L0.struct_e").get_shape()[1])
+                        cfg.rank_identity = ri
+                        cfg.observer_dim = ri
     tokenizer, model = _load_model(args)
     router = LuhmannRouter(cfg)
     router.eval()
