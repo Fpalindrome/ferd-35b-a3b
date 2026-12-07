@@ -491,12 +491,20 @@ class LuhmannObserverPack(nn.Module):
             p0 = sel_probs
             p = p0
             alpha = self.cfg.eigen_alpha
+            tiny = torch.finfo(p.dtype).tiny
+            log_p0 = p0.clamp_min(tiny).log()
             halted = torch.zeros(cand.shape[:-1], dtype=torch.bool, device=cand.device)
             eigen_delta = torch.zeros(cand.shape[:-1], dtype=p.dtype, device=cand.device)
             for _ in range(self.cfg.eigen_deliberation_steps):
-                p_next = (1.0 - alpha) * p0 + alpha * torch.matmul(
-                    p.unsqueeze(-2), A_delib
-                ).squeeze(-2)
+                # Geometric (log-space) contractive eigen-update:
+                # p_{m+1} ∝ p_0^(1-α) · (p_m A)^α. Unlike additive mixing,
+                # 0.2% probability spillover from rank-1 onto rank-35 cannot
+                # swamp rank-7/8 experts that still hold strong clarity.
+                peer_msg = torch.matmul(p.unsqueeze(-2), A_delib).squeeze(-2)
+                p_next = torch.softmax(
+                    (1.0 - alpha) * log_p0 + alpha * peer_msg.clamp_min(tiny).log(),
+                    dim=-1,
+                )
                 delta = 0.5 * (p_next - p).abs().sum(dim=-1)
                 active = ~halted
                 p = torch.where(active.unsqueeze(-1), p_next, p)
@@ -507,7 +515,6 @@ class LuhmannObserverPack(nn.Module):
             if self.cfg.eigen_weight_dispatch:
                 # Re-apply vote_temperature to eigen-consensus log-probs so
                 # entropy calibration stays decoupled from selection sharpness.
-                tiny = torch.finfo(p.dtype).tiny
                 weight_probs = torch.softmax(
                     p.clamp_min(tiny).log() * (sel_T / self.cfg.vote_temperature),
                     dim=-1,

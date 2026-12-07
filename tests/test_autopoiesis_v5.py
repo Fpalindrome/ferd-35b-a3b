@@ -453,7 +453,7 @@ def test_blind_spot_omp_picks_unobserved_component_and_early_halts():
         blind_spot_halt_tol=0.05,
         min_active_experts=2,
         lambda_blind=0.8,
-        selection_temperature=0.5,
+        selection_temperature=1.0,
         vote_temperature=1.0,
     )
     pack = LuhmannObserverPack(cfg)
