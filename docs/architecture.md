@@ -97,6 +97,50 @@ Measured memory path on the 3090:
   `PYTORCH_CUDA_ALLOC_CONF=garbage_collection_threshold:0.6`.
 - steady state: peak 19,925 MiB, ~8.6–9.3 min/step, ~23 h for 150 steps.
 
+## Public API
+
+```python
+import ferd_35b_a3b as ferd
+
+ferd.DEFAULT_MODEL_ID            # "Qwen/Qwen4-35B-A3B"
+cfg = ferd.FerdConfig.from_pretrained()
+router = ferd.LuhmannRouter(cfg)          # + LuhmannObserverPack, CompetenceSenate
+bank = ferd.ExpertBank(cfg, device="cuda")
+ple = ferd.PleHostTable(cfg.ngram_vocab_size_base, cfg.ple_embed_dim, ...)
+
+route = router.forward_layer(L, x, stock_probs=probs, irritation_in=prev,
+                             history_mask=won)
+router.senate_loss()     # training mode only; None at inference
+router.reset_session()   # rel_mem -> rel_mem_base bitwise, counters zeroed
+```
+
+Expert bank tiers (binary units): one routed expert is 3 × 2048 × 512 =
+3.15 M elements (6.0 MiB bf16, 1.5 MiB int4); layer competence anchors are
+LRU-pinned bf16 (40 × 6.0 MiB), hot experts bf16 LRU in VRAM, cold experts
+int4 + per-row scales in page-locked DDR5 (0.375 GiB/layer → 15.0 GiB for
+all 40). Page-lock budgets are enforced, not advisory: the bank sizes the
+sum of host tiers against `min(host_pin_budget_gb, host_pin_hard_cap_gb)`
+(24 GiB Windows cap) and refuses a tier that would breach it — at stock
+shape the 38.1 GiB n-gram PLE table therefore exits 2 rather than pinning.
+The real memory path on this box supersedes pinning for eval and training:
+ngram shards are streamed (`ple_stream.py`) and the trunk tiered by
+accelerate — see the D2 section above.
+
+## Determinism
+
+`reset_session()` restores the alliance memory bitwise: every pack's
+`rel_mem` returns byte-for-byte to its base prior `rel_mem_base` (set at
+construction, persisted by `save_observers`, never written by calibration)
+and the silence counters restart. It is **not** a replay switch — the
+`ema_win` win-rate prior and the fitted poles survive the boundary on
+purpose, so the pass after a reset routes differently.
+
+Replay determinism is fresh construction at the same seed: a router built
+after `torch.manual_seed(s)` over identical inputs reproduces expert ids
+and mixing weights exactly, layer for layer — what a benchmark arm gets
+from a re-run. The dry-run chat stream is seeded from `sha256(prompt)`,
+so `make smoke` is stable across processes.
+
 ## Conventions
 
 - Tests: CPU-only (`conftest.py` pins `CUDA_VISIBLE_DEVICES=-1`), tiny
