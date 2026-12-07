@@ -87,6 +87,68 @@ class FerdConfig:
     # Bit-exact stock-router baseline switch.
     stock_router: bool = False
 
+    # Tier 0 decoupled selection / stationary memory switches (None/False keep V4 bit-exact).
+    selection_temperature: float | None = None
+    normalize_memory_updates: bool = False
+
+    # V5 Luhmannian autopoiesis & second-order deliberation (Part 2 Pillars 1-4).
+    # Setting ``autopoietic_mode=True`` activates the coherent V5 preset.
+    autopoietic_mode: bool = False
+    compact_observers: bool = False
+    deliberation_dim: int = 64
+    # Pillar 1: sequence-scoped causal fast memory ("off" | "covariance" | "predictive")
+    fast_memory_mode: str = "off"
+    fast_memory_decay: float = 0.95
+    eta_fast: float = 0.15
+    fast_memory_chunk: int = 16
+    causal_fatigue: bool = False
+    # Pillar 2: nonlinear Spencer-Brown distinction & Gram-Schmidt blind-spot OMP
+    nonlinear_distinction: bool = False
+    distinction_sharpness: float = 1.0
+    blind_spot_omp: bool = False
+    lambda_blind: float = 0.35
+    blind_spot_halt_tol: float = 0.0
+    min_active_experts: int = 4
+    # Pillar 3: per-token causal irritation coupling
+    per_token_irritation: bool = False
+    kappa_tau_irr: float = 0.25
+    # Pillar 4: token-conditioned double contingency & eigen-deliberation
+    eigen_deliberation_steps: int = 0
+    eigen_alpha: float = 0.35
+    eigen_red_beta: float = 0.5
+    eigen_halt_tol: float = 0.02
+    eigen_weight_dispatch: bool = False
+
+    def __post_init__(self) -> None:
+        if self.autopoietic_mode:
+            self.apply_autopoietic_preset()
+
+    def apply_autopoietic_preset(self) -> None:
+        """Activate the coherent V5 autopoietic & second-order deliberation preset.
+
+        Called automatically when ``autopoietic_mode=True`` at construction or
+        when an eval/training arm enables ``autopoietic_mode``. Leaves explicit
+        non-default user overrides intact where already configured.
+        """
+        self.autopoietic_mode = True
+        self.compact_observers = True
+        if self.rank_identity > self.deliberation_dim:
+            self.rank_identity = self.deliberation_dim
+        if self.observer_dim > self.deliberation_dim:
+            self.observer_dim = self.deliberation_dim
+        if self.selection_temperature is None:
+            self.selection_temperature = 1.0
+        self.normalize_memory_updates = True
+        if self.fast_memory_mode == "off":
+            self.fast_memory_mode = "covariance"
+        self.causal_fatigue = True
+        self.nonlinear_distinction = True
+        self.blind_spot_omp = True
+        self.per_token_irritation = True
+        if self.eigen_deliberation_steps == 0:
+            self.eigen_deliberation_steps = 2
+        self.eigen_weight_dispatch = True
+
     def set_stock_router(self, value: bool = True) -> None:
         self.stock_router = bool(value)
 

@@ -65,6 +65,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--senate-refine-steps", type=int, default=0,
                    help="optional 0..200 SGD steps aligning the clarity field "
                         "and senate reps after the closed-form fit")
+    p.add_argument("--autopoietic", action="store_true",
+                   help="calibrate compact V5 autopoietic observers (~185 MiB) "
+                        "with nonlinear distinction and SVD structural identities")
+    p.add_argument("--val-fraction", type=float, default=0.0,
+                   help="optional trailing fraction (e.g. 0.1) held out of ridge "
+                        "to report true val_decision_overlap")
     p.add_argument("--solve-only", action="store_true",
                    help="refit from the cached --pairs-dir without loading any "
                         "model: token count and geometry come from the cache")
@@ -188,6 +194,7 @@ def _finish(router: LuhmannRouter, pairs: dict, args: argparse.Namespace) -> int
         router, pairs, args.lam, args.out_dir,
         senate_refine_steps=args.senate_refine_steps,
         competence_alpha=args.competence_alpha,
+        val_fraction=args.val_fraction,
     )
     save_observers(router, args.out_dir)
     print(json.dumps(report, indent=2))
@@ -199,7 +206,7 @@ def _run_tiny(args: argparse.Namespace) -> int:
     cfg = FerdConfig(
         num_hidden_layers=args.tiny_debug, hidden_size=32, num_experts=16,
         moe_intermediate_size=8, rank_identity=8, observer_dim=8,
-        local_candidates=8, top_k=4,
+        local_candidates=8, top_k=4, autopoietic_mode=args.autopoietic,
     )
     router = LuhmannRouter(cfg)
     router.eval()
@@ -229,6 +236,8 @@ def _run_real(args: argparse.Namespace) -> int:
             "calibration corpus text."
         ))
     cfg = FerdConfig.from_pretrained(args.model)
+    if args.autopoietic:
+        cfg.apply_autopoietic_preset()
     try:
         tokenizer, model = _load_model(args)
         text = Path(args.corpus_file).read_text(encoding="utf-8")
@@ -342,12 +351,14 @@ def _run_solve_only(args: argparse.Namespace) -> int:
                     sd["Y_neg"].float().to(dev))
     X0, Yp0 = pairs[ids[0]][0], pairs[ids[0]][1]
     cfg = FerdConfig(num_hidden_layers=len(ids), hidden_size=int(X0.shape[1]),
-                     num_experts=int(Yp0.shape[1]))
+                     num_experts=int(Yp0.shape[1]),
+                     autopoietic_mode=args.autopoietic)
     torch.manual_seed(args.seed)
     router = LuhmannRouter(cfg).to(dev)
     report = calibrate(router, pairs, lam=args.lam, out_dir=args.out_dir,
                        senate_refine_steps=args.senate_refine_steps,
-                       competence_alpha=args.competence_alpha)
+                       competence_alpha=args.competence_alpha,
+                       val_fraction=args.val_fraction)
     save_observers(router, args.out_dir)
     print(json.dumps(report, indent=2))
     return 0

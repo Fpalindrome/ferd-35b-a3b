@@ -43,6 +43,9 @@ def decayed_cumsum(
     gamma: float,
     chunk: int = 1024,
     dim: int = -2,
+    *,
+    strict_causal: bool = False,
+    normalize: bool = False,
 ) -> torch.Tensor:
     """Causal geometric prefix sum ``F[t] = mask[t] + gamma * F[t - 1]`` along ``dim``.
 
@@ -52,19 +55,13 @@ def decayed_cumsum(
         chunk: scan window; positions past one window carry into the next.
         dim: axis to scan (negative dims allowed); the default ``-2`` is the
             token axis of a ``[B, T, E]`` history mask.
+        strict_causal: when True, shifts ``mask`` right by 1 (zero at ``t=0``)
+            so position ``t`` sees strictly past events ``< t``.
+        normalize: when True, scales contributions by ``(1 - gamma)`` so the
+            prefix sum remains bounded in ``[0, 1]`` for unit masks.
 
     Returns:
         Float tensor of ``mask``'s shape holding the decayed running total.
-
-    The closed form of this recurrence is a ``[T, T]`` lower-triangular geometric
-    matrix, which the chunked scan never materializes: only one ``chunk``-wide
-    window is ever live, so memory stays ``O(mask)`` for any sequence length.
-    Inside a window the recurrence resolves by a ``log2(chunk)``-step parallel
-    scan — each step adds the value ``step`` positions back scaled by
-    ``gamma ** step`` — which is exact for the geometric kernel and avoids the
-    ``gamma ** -t`` rescaling that overflows once ``gamma < 1`` and the window is
-    long. Scanning is causal: position ``t`` only ever sees ``mask[.., t, ..]``
-    and its past.
     """
     assert chunk >= 1, f"chunk must be >= 1, got {chunk}"
     if not mask.is_floating_point():
@@ -72,6 +69,13 @@ def decayed_cumsum(
     if dim < 0:
         dim += mask.dim()
     total = mask.shape[dim]
+    if strict_causal and total > 0:
+        pad_shape = list(mask.shape)
+        pad_shape[dim] = 1
+        zero = torch.zeros(pad_shape, dtype=mask.dtype, device=mask.device)
+        mask = torch.cat([zero, mask.narrow(dim, 0, total - 1)], dim=dim)
+    if normalize:
+        mask = mask * (1.0 - gamma)
     out = torch.zeros_like(mask)
     carry = None                                    # F of the position before the window
     for start in range(0, total, chunk):
@@ -122,6 +126,21 @@ def _standardize_d(d: torch.Tensor) -> torch.Tensor:
     return (d - mean) / (std + 1e-6)
 
 
+class FastMemoryState(NamedTuple):
+    """Sequence-scoped causal autopoietic state for one layer (train == eval).
+
+    ``R_fast [B, E, E]`` is the bounded fast relational covariance /
+    expectation-error memory, ``mu [B, E]`` the bounded causal EMA occupancy,
+    and ``fatigue [B, E]`` the strictly causal decayed token fatigue. All three
+    reset cleanly at sequence boundaries and evolve identically during parallel
+    training/prefill (``T > 1``) and autoregressive decode (``T = 1``).
+    """
+
+    R_fast: torch.Tensor
+    mu: torch.Tensor
+    fatigue: torch.Tensor
+
+
 class LuhmannObserverPack(nn.Module):
     """Dual-pole distinction observer for one MoE layer.
 
@@ -142,33 +161,49 @@ class LuhmannObserverPack(nn.Module):
         # Two sides of the distinction: what an expert marks, what it unmarks.
         self.a_pos = nn.Parameter(torch.randn(E, H) * 0.02)
         self.a_neg = nn.Parameter(torch.randn(E, H) * 0.02)
-        # Structural signature of each expert in identity space; it is embedded
-        # by W_id into observer space to give the unit signature u_e. Start all
-        # experts at one shared signature plus small noise: after normalize the
-        # u_e stay one common direction, so fresh clarity is a scaled readout
-        # of the poles — differentiation is learned, not accidental.
+        # Structural signature of each expert in identity space.
         self.struct_e = nn.Parameter(torch.ones(E, ri) + 0.05 * torch.randn(E, ri))
 
-        self.W_q = nn.Linear(H, od, bias=False)
-        self.W_id = nn.Linear(ri, od, bias=False)
-        # Isometric observation maps: W_qᵀW_q (resp. W_idᵀ...) is an orthogonal
-        # projection, never a scrambling random matrix. With the shared
-        # signature this makes clarity = <x, a_pos − β·a_neg>/√od exactly when
-        # od == H; when od < H it is the same field confined to a rank-od
-        # subspace, and nothing more can be asked of it.
-        def _iso(out: int, inn: int) -> torch.Tensor:
-            w = torch.zeros(out, inn)
-            k = min(out, inn)
-            w[range(k), range(k)] = 1.0
-            return w
-        with torch.no_grad():
-            self.W_q.weight.copy_(_iso(od, H))
-            self.W_id.weight.copy_(_iso(od, ri))
+        if not cfg.compact_observers:
+            self.W_q: nn.Linear | None = nn.Linear(H, od, bias=False)
+            self.W_id: nn.Linear | None = nn.Linear(ri, od, bias=False)
 
-        # Fixed L2-unit identity embedding: never trained, feeds alliance
-        # affinity rather than the clarity form itself.
-        m = torch.randn(E, ri)
-        self.register_buffer("m", F.normalize(m, dim=-1), persistent=True)
+            def _iso(out: int, inn: int) -> torch.Tensor:
+                w = torch.zeros(out, inn)
+                k = min(out, inn)
+                w[range(k), range(k)] = 1.0
+                return w
+
+            with torch.no_grad():
+                self.W_q.weight.copy_(_iso(od, H))
+                self.W_id.weight.copy_(_iso(od, ri))
+
+            # Fixed L2-unit identity embedding (V4 layout).
+            m = torch.randn(E, ri)
+            self.register_buffer("m", F.normalize(m, dim=-1), persistent=True)
+        else:
+            # V5 compact layout: eliminates the 1,280 MiB 2048x2048 identity
+            # projections and 80 MiB unused ``m`` buffer across 40 layers.
+            self.W_q = None
+            self.W_id = None
+
+        # Compact second-order double-contingency deliberation head (Pillar 4).
+        if cfg.eigen_deliberation_steps > 0:
+            ds = cfg.deliberation_dim
+            self.delib_W_st: nn.Linear | None = nn.Linear(5, ds, bias=False)
+            self.delib_W_id: nn.Linear | None = nn.Linear(ri, ds, bias=False)
+            self.delib_W_q: nn.Linear | None = nn.Linear(ds, ds, bias=False)
+            self.delib_W_k: nn.Linear | None = nn.Linear(ds + ri, ds, bias=False)
+            with torch.no_grad():
+                nn.init.normal_(self.delib_W_st.weight, std=0.1)
+                nn.init.normal_(self.delib_W_id.weight, std=0.1 / math.sqrt(max(ri, 1)))
+                nn.init.normal_(self.delib_W_q.weight, std=0.1 / math.sqrt(max(ds, 1)))
+                nn.init.normal_(self.delib_W_k.weight, std=0.1 / math.sqrt(max(ds + ri, 1)))
+        else:
+            self.delib_W_st = None
+            self.delib_W_id = None
+            self.delib_W_q = None
+            self.delib_W_k = None
 
         # Alliance memory: symmetric, nonzero on fresh init, and its pristine
         # copy so a session reset restores it bitwise.
@@ -186,80 +221,200 @@ class LuhmannObserverPack(nn.Module):
         # cleared on eval forwards so no stale autograd graph leaks.
         self._last_rep: torch.Tensor | None = None
 
-    def clarity(self, x: torch.Tensor) -> torch.Tensor:
-        """Two-sided distinction score ``d [B, T, E]`` for float32 ``x [B, T, H]``.
+    def clarity_components(
+        self, x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return ``(d, s_pos, s_neg)`` each ``[B, T, E]`` for float32 ``x [B, T, H]``.
 
-        ``d_e = <s_pos W_q, u_e> - beta_neg * <s_neg W_q, u_e>`` with the token
-        observation ``s = x W_qᵀ`` read along each expert's marked (``P``) and
-        unmarked (``N``) form, projected on the expert's signature
-        ``u_e = normalize(struct_e W_idᵀ)``. ``W_id`` puts the signature in the
-        same observer space as the observation, so ``rank_identity`` and
-        ``observer_dim`` stay independent.
+        In V4 mode computes the trilinear observer projection; in V5 compact
+        mode reads ``x @ a_pos.T`` / ``x @ a_neg.T`` directly (avoiding two
+        ``2048x2048`` identity matmuls). With ``cfg.nonlinear_distinction``
+        applies the asymmetric Spencer-Brown form
+        ``softplus(alpha * z(s_pos)) - beta_neg * softplus(alpha * z(s_neg))``
+        so marked inclusion and unmarked exclusion cannot collapse into a
+        single linear hyperplane.
         """
-        w_q = self.W_q.weight
-        q = x @ w_q.T
-        P = self.a_pos @ w_q.T
-        N = self.a_neg @ w_q.T
-        U = F.normalize(self.W_id(self.struct_e), dim=-1)
-        s_pos = torch.einsum("btr,er,er->bte", q, P, U)
-        s_neg = torch.einsum("btr,er,er->bte", q, N, U)
-        return s_pos - self.cfg.beta_neg * s_neg
+        if self.cfg.compact_observers or self.W_q is None or self.W_id is None:
+            s_pos = x @ self.a_pos.T
+            s_neg = x @ self.a_neg.T
+        else:
+            w_q = self.W_q.weight
+            q = x @ w_q.T
+            P = self.a_pos @ w_q.T
+            N = self.a_neg @ w_q.T
+            U = F.normalize(self.W_id(self.struct_e), dim=-1)
+            s_pos = torch.einsum("btr,er,er->bte", q, P, U)
+            s_neg = torch.einsum("btr,er,er->bte", q, N, U)
+        if self.cfg.nonlinear_distinction:
+            alpha = self.cfg.distinction_sharpness
+            m_n = _standardize_d(s_pos)
+            u_n = _standardize_d(s_neg)
+            d = F.softplus(alpha * m_n) - self.cfg.beta_neg * F.softplus(alpha * u_n)
+            return d, m_n, u_n
+        return s_pos - self.cfg.beta_neg * s_neg, s_pos, s_neg
 
-    def resonance_skip(self, d: torch.Tensor) -> torch.Tensor:
+    def clarity(self, x: torch.Tensor) -> torch.Tensor:
+        """Two-sided distinction score ``d [B, T, E]`` for float32 ``x [B, T, H]``."""
+        d, _, _ = self.clarity_components(x)
+        return d
+
+    def resonance_skip(
+        self,
+        d: torch.Tensor,
+        irritation_in: torch.Tensor | float | None = None,
+    ) -> torch.Tensor:
         """Operational-silence gate ``skipped [B, T]`` (bool) for clarity ``d [B, T, E]``.
 
-        A token is silent when no expert resonates with it — its best distinction
-        clarity ``max_e d_e`` stays under ``cfg.resonance_threshold`` — so it gets
-        no routed expert dispatch. ``resonance_threshold <= 0`` (the default)
-        skips nothing, which keeps the router a lossless baseline.
+        When ``cfg.per_token_irritation`` is enabled and ``irritation_in`` is
+        supplied, higher lower-layer irritation lowers the silence threshold
+        ``tau(L+1) = tau_0 * (1 - kappa_tau_irr * I_L)`` so irritated tokens
+        resist operational silencing while calm tokens silence more freely.
         """
         if self.cfg.resonance_threshold <= 0:
             return torch.zeros(d.shape[:-1], dtype=torch.bool, device=d.device)
-        return d.amax(dim=-1) < self.cfg.resonance_threshold
+        tau: float | torch.Tensor = self.cfg.resonance_threshold
+        if self.cfg.per_token_irritation and irritation_in is not None:
+            irr = (
+                irritation_in.to(device=d.device, dtype=d.dtype)
+                if torch.is_tensor(irritation_in)
+                else float(irritation_in)
+            )
+            if torch.is_tensor(irr):
+                tau = (self.cfg.resonance_threshold * (1.0 - self.cfg.kappa_tau_irr * irr)).clamp_min(0.0)
+            else:
+                tau = max(0.0, self.cfg.resonance_threshold * (1.0 - self.cfg.kappa_tau_irr * irr))
+        return d.amax(dim=-1) < tau
+
+    def causal_fast_memory(
+        self,
+        dn: torch.Tensor,
+        fast_state: FastMemoryState | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, FastMemoryState]:
+        """Sequence-scoped causal autopoietic memory ``(a_fast, mu_seq, fat_seq, next_state)``.
+
+        Operates identically in ``.train()`` and ``.eval()`` and yields bit-wise
+        (within fp32 associative rounding) identical results between parallel
+        prefill (``T > 1``) and step-by-step autoregressive decode (``T = 1``).
+        """
+        B, T, E = dn.shape
+        device, dtype = dn.device, dn.dtype
+        g = self.cfg.fast_memory_decay
+        gt = self.cfg.gamma_tok
+        if fast_state is None:
+            R_cur = torch.zeros(B, E, E, device=device, dtype=dtype)
+            mu0 = torch.zeros(B, E, device=device, dtype=dtype)
+            fat0 = torch.zeros(B, E, device=device, dtype=dtype)
+        else:
+            R_cur = fast_state.R_fast.to(device=device, dtype=dtype)
+            mu0 = fast_state.mu.to(device=device, dtype=dtype)
+            fat0 = fast_state.fatigue.to(device=device, dtype=dtype)
+
+        pi = torch.softmax(dn, dim=-1)                       # [B, T, E]
+        v = pi.detach()                                      # causal trace
+
+        # Strictly causal shifted occupancy mu_seq[t] = g*mu[t-1] + (1-g)*v[t-1]
+        v_shift = torch.cat(
+            [torch.zeros(B, 1, E, device=device, dtype=dtype), v[:, :-1]],
+            dim=1,
+        )
+        powers = g ** torch.arange(T, device=device, dtype=dtype)
+        mu_from_v = decayed_cumsum(
+            v_shift * (1.0 - g), g, chunk=self.cfg.fatigue_chunk, dim=-2
+        )
+        mu_seq = mu0.unsqueeze(1) * powers.view(1, T, 1) + mu_from_v
+        mu_end = mu_seq[:, -1] * g + (1.0 - g) * v[:, -1]
+
+        # Strictly causal token fatigue fat_seq[t] = gt*fat[t-1] + (1-gt)*v[t-1]
+        fat_powers = gt ** torch.arange(T, device=device, dtype=dtype)
+        fat_from_v = decayed_cumsum(
+            v_shift * (1.0 - gt), gt, chunk=self.cfg.fatigue_chunk, dim=-2
+        )
+        fat_seq = fat0.unsqueeze(1) * fat_powers.view(1, T, 1) + fat_from_v
+        fat_end = fat_seq[:, -1] * gt + (1.0 - gt) * v[:, -1]
+
+        mode = self.cfg.fast_memory_mode
+        if mode == "covariance":
+            # Block-causal dual computation: never materializes [B, T, E, E],
+            # exact match with step-by-step T=1 recurrence.
+            block = min(max(1, self.cfg.fatigue_chunk), 512)
+            a_chunks: list[torch.Tensor] = []
+            for start in range(0, T, block):
+                end = min(start + block, T)
+                w = end - start
+                pi_b = pi[:, start:end]
+                v_b = v[:, start:end]
+                mu_b = mu_seq[:, start:end]
+                p_b = (g ** torch.arange(w, device=device, dtype=dtype)).view(1, w, 1)
+                a_carry = torch.bmm(pi_b, R_cur) * p_b
+                if w > 1:
+                    idx = torch.arange(w, device=device)
+                    diff = idx.unsqueeze(1) - idx.unsqueeze(0) - 1
+                    W_b = torch.where(
+                        diff >= 0,
+                        (1.0 - g) * (g ** diff.clamp_min(0).to(dtype)),
+                        torch.zeros((), device=device, dtype=dtype),
+                    )
+                    sim_v = torch.bmm(pi_b, v_b.transpose(1, 2)) * W_b.unsqueeze(0)
+                    sim_mu = torch.bmm(pi_b, mu_b.transpose(1, 2)) * W_b.unsqueeze(0)
+                    a_intra = torch.bmm(sim_v, v_b) - torch.bmm(sim_mu, mu_b)
+                    a_chunks.append(a_carry + a_intra)
+                else:
+                    a_chunks.append(a_carry)
+                g_tail = ((1.0 - g) * (g ** torch.arange(w - 1, -1, -1, device=device, dtype=dtype))).view(1, w, 1)
+                R_cur = (
+                    (g ** w) * R_cur
+                    + torch.bmm((v_b * g_tail).transpose(1, 2), v_b)
+                    - torch.bmm((mu_b * g_tail).transpose(1, 2), mu_b)
+                )
+            a_fast = torch.cat(a_chunks, dim=1)
+        elif mode == "predictive":
+            # Luhmannian Erwartungsenttaeuschung (expectation-disappointment):
+            # only unexpected transitions reshape R_fast.
+            R_base = self.rel_mem_base.to(device=device, dtype=dtype).unsqueeze(0)
+            a_list: list[torch.Tensor] = []
+            mu_c = mu0
+            for t in range(T):
+                a_t = torch.bmm(pi[:, t : t + 1], R_cur).squeeze(1)
+                a_list.append(a_t)
+                q_hat = torch.softmax(
+                    torch.bmm(mu_c.unsqueeze(1), R_base + R_cur).squeeze(1), dim=-1
+                )
+                delta = v[:, t] - q_hat
+                dm = delta.unsqueeze(-1) * mu_c.unsqueeze(-2)
+                R_cur = g * R_cur + self.cfg.eta_fast * 0.5 * (dm + dm.transpose(-1, -2))
+                mu_c = g * mu_c + (1.0 - g) * v[:, t]
+            a_fast = torch.stack(a_list, dim=1)
+        else:
+            a_fast = torch.zeros_like(dn)
+
+        return a_fast, mu_seq, fat_seq, FastMemoryState(R_cur.detach(), mu_end.detach(), fat_end.detach())
 
     def stage_a_scores(
         self,
         d: torch.Tensor,
         history_mask: torch.Tensor | None = None,
+        *,
+        fast_affinity: torch.Tensor | None = None,
+        fast_mu: torch.Tensor | None = None,
+        fast_fatigue: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Stage A competence score ``s [B, T, E]`` for clarity ``d [B, T, E]``.
-
-        ``s = dn - lam_pop * log1p(ema_win) + eta_affinity * softmax(dn) @
-        rel_mem - alpha_f * decayed_cumsum(history_mask, gamma_tok,
-        fatigue_chunk)``, where ``dn = _standardize_d(d)`` is the clarity z-scored
-        per token. Standardizing first is what makes the gate, the affinity
-        softmax and the prior penalties commensurable: raw clarity can ride at
-        any scale the poles land on, and none of these terms should inherit that
-        scale. Clarity alone answers "does this distinction fit this token";
-        competence also has to ask what that distinction has already cost the
-        system:
-
-        * ``- lam_pop * log1p(ema_win)`` — the popularity prior. An expert with a
-          high streaming win rate is discounted, logarithmically so the penalty
-          stays bounded while the win counter grows.
-        * ``+ eta_affinity * softmax(d) @ rel_mem`` — autopoietic alliance
-          affinity: this token's own probable-expert distribution reads
-          ``rel_mem``, so past co-observation reshapes which distinctions are
-          worth marking now. Only ``rel_mem`` carries the alliance signal; ``m``
-          is an identity-space signature, not comparable with ``d``, and is never
-          dotted against it.
-        * ``- alpha_f * decayed_cumsum(history_mask, ...)`` — causal token
-          fatigue. ``history_mask [B, T, E]`` holds ``1.0`` where an expert won
-          that token slot; the geometric scan along the token axis charges an
-          expert for re-entering its own recent wins, and position ``t`` sees
-          only ``<= t``, so scores stay correct as a stream is appended.
-
-        The affinity term is skipped when ``eta_affinity == 0`` (no zero-weighted
-        matmul in the autograd graph) and the fatigue term only exists when
-        ``history_mask`` is supplied.
-        """
-        d = _standardize_d(d)
-        s = d - self.cfg.lam_pop * torch.log1p(self.ema_win)
+        """Stage A competence score ``s [B, T, E]`` for clarity ``d [B, T, E]``."""
+        dn = _standardize_d(d)
+        occ = fast_mu if fast_mu is not None else self.ema_win
+        s = dn - self.cfg.lam_pop * torch.log1p(occ)
         if self.cfg.eta_affinity != 0.0:
-            s = s + self.cfg.eta_affinity * (torch.softmax(d, dim=-1) @ self.rel_mem)
-        if history_mask is not None:
+            s = s + self.cfg.eta_affinity * (torch.softmax(dn, dim=-1) @ self.rel_mem)
+        if fast_affinity is not None and self.cfg.eta_fast != 0.0:
+            s = s + self.cfg.eta_fast * fast_affinity
+        if fast_fatigue is not None and self.cfg.causal_fatigue:
+            s = s - self.cfg.alpha_f * fast_fatigue
+        elif history_mask is not None:
             s = s - self.cfg.alpha_f * decayed_cumsum(
-                history_mask, self.cfg.gamma_tok, self.cfg.fatigue_chunk
+                history_mask,
+                self.cfg.gamma_tok,
+                self.cfg.fatigue_chunk,
+                strict_causal=self.cfg.causal_fatigue,
+                normalize=self.cfg.causal_fatigue,
             )
         return s
 
@@ -268,13 +423,7 @@ class LuhmannObserverPack(nn.Module):
         d: torch.Tensor,
         history_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Shortlist the ``K = min(cfg.local_candidates, E)`` best experts.
-
-        Returns ``LongTensor [B, T, K]`` of expert ids ranked by
-        :meth:`stage_a_scores` — the local candidate set Stage B1 elects from.
-        ``torch.topk`` picks each row's ``K`` highest-scoring experts, so ids are
-        distinct within a row: no expert is a candidate twice for one token.
-        """
+        """Shortlist the ``K = min(cfg.local_candidates, E)`` best experts."""
         s = self.stage_a_scores(d, history_mask=history_mask)
         k = min(self.cfg.local_candidates, s.shape[-1])
         return torch.topk(s, k, dim=-1).indices
@@ -283,146 +432,259 @@ class LuhmannObserverPack(nn.Module):
         self,
         scores: torch.Tensor,
         cand: torch.Tensor,
-        lam_r: float,
+        lam_r: float | torch.Tensor,
         target_mass: float | torch.Tensor = 1.0,
+        *,
+        x: torch.Tensor | None = None,
+        stance_feats: torch.Tensor | None = None,
     ) -> ElectResult:
         """Stage B1 election over the shortlist ``cand [B, T, K]``.
 
-        ``scores [B, T, K]`` are the Stage A scores of each candidate slot.
-        The election seats ``min(cfg.top_k, K)`` winners:
-
-        * **Peer election.** ``P_all = a_pos @ W_q.weight.T`` puts every
-          expert's marked pole in observer space once, and ``Pc = P_all[cand]``
-          gathers the candidate rows; the normalized Gram
-          ``L0_local = Pc Pcᵀ / sqrt(observer_dim)`` is averaged over
-          candidate slots into an endorsement score, and the best-endorsed
-          candidate is the row's representative (``rep_idx``, ``rep_state``).
-        * **Stance repulsion.** ``torch.softmax(scores)``, ``probs``, are the
-          committee probabilities. Greedy picks rank
-          ``adj = probs * (1 - lam_r * maxcos)``, where ``maxcos`` is the
-          largest cosine between the candidate's normalized ``a_pos`` stance
-          and the stances already picked. The first pick is unpenalized and a
-          picked slot is never picked again, so a duplicate stance loses its
-          seat to the next distinct perspective.
-        * **Weights.** The selected committee probs renormalize to
-          ``target_mass`` — a float, or a ``[B, T]`` per-token tensor holding
-          the stock router's top-``top_k`` mass — so routed energy stays at
-          the stock level.
-        * **Entropy.** ``entropy [B, T]`` is the normalized Shannon entropy
-          of the renormalized selected weights (``/ log k``): this layer's
-          irritation ``I_L`` for the next layer's repulsion.
+        Supports both V4 greedy stance-repulsion (using precomputed ``E x E``
+        Gram to avoid the ``160 MiB`` ``[B, T, C, H]`` copy and clamping
+        ``1 - lam_r * maxcos >= 0``) and V5 enhancements:
+        * Decoupled ``selection_temperature`` vs ``vote_temperature``.
+        * Pillar 4 token-conditioned double-contingency eigen-deliberation.
+        * Pillar 2 Gram-Schmidt blind-spot residual OMP + optional early halt.
         """
-        # Committee probs live on the candidate grid; scores may carry fewer
-        # leading dims, so broadcast them onto cand's shape. cfg.vote_temperature
-        # (calibrated to stock top-k sharpness) divides the scores first: at
-        # stage-A scales the raw softmax lands near uniform 1/K, seating eight
-        # near-tied experts at equal weight.
-        probs = torch.softmax(scores / self.cfg.vote_temperature,
-                              dim=-1).expand(cand.shape)
+        C = cand.shape[-1]
+        k = min(self.cfg.top_k, C)
 
-        # Peer election inside the shortlist. Every expert's marked pole goes to
-        # observer space once (E × r), then only the r-wide rows are gathered at
-        # the candidate slots: gathering [B, T, K, r] beats gathering the H-wide
-        # a_pos rows and matmul-ing them, and scores the identical poles.
-        P_all = self.a_pos @ self.W_q.weight.T               # [E, r]
-        Pc = P_all[cand]                                     # [B, T, K, r]
-        L0_local = Pc @ Pc.transpose(-1, -2) / math.sqrt(self.cfg.observer_dim)
-        rep_slot = L0_local.mean(dim=-2).argmax(-1)          # [B, T]
-        rep_idx = cand.gather(-1, rep_slot.unsqueeze(-1)).reshape(-1)  # [B*T]
-        r = Pc.shape[-1]
-        rep_state = Pc.gather(
-            -2, rep_slot.unsqueeze(-1).unsqueeze(-1).expand(-1, -1, 1, r)
-        ).squeeze(-2)
+        # Decouple selection temperature from weight-mixing temperature.
+        sel_T = (
+            self.cfg.vote_temperature
+            if self.cfg.selection_temperature is None
+            else self.cfg.selection_temperature
+        )
+        sel_probs = torch.softmax(scores / sel_T, dim=-1).expand(cand.shape)
+        weight_probs = torch.softmax(scores / self.cfg.vote_temperature, dim=-1).expand(cand.shape)
 
-        # Greedy top-k with multiplicative stance repulsion. Stances live in
-        # hidden space; only their cosines matter, so the dimension is free, and
-        # the normalized table is built once per call and gathered per slot.
+        # Precompute E x E normalized stance Gram ONCE (256 KiB), then gather
+        # candidate sub-Gram G_c [B, T, C, C] (3.1 MiB) — eliminates 160 MiB
+        # [B, T, C, H] activation spike in both V4 and V5!
         stance_all = F.normalize(self.a_pos, dim=-1)         # [E, H]
-        stance_c = stance_all[cand]                          # [B, T, K, H]
-        h = stance_c.shape[-1]
-        k = min(self.cfg.top_k, cand.shape[-1])
-        picked = torch.zeros(cand.shape, dtype=torch.bool, device=cand.device)
-        maxcos = torch.zeros_like(probs)
-        sel: list[torch.Tensor] = []
-        for i in range(k):
-            adj = probs if i == 0 else probs * (1.0 - lam_r * maxcos)
-            if i:
-                adj = adj.masked_fill(picked, float("-inf"))   # never re-pick
-            slot = adj.argmax(-1)
-            sel.append(slot)
-            picked = picked | F.one_hot(slot, cand.shape[-1]).bool()
-            if i + 1 < k:                                   # stance overlap for later rounds
-                st = stance_c.gather(
-                    -2, slot.unsqueeze(-1).unsqueeze(-1).expand(-1, -1, 1, h)
+        G_all = stance_all @ stance_all.T                    # [E, E]
+        G_c = G_all[cand.unsqueeze(-1), cand.unsqueeze(-2)]  # [B, T, C, C]
+
+        # Pillar 4: Token-conditioned double-contingency eigen-deliberation
+        eigen_delta: torch.Tensor | None = None
+        A_delib: torch.Tensor | None = None
+        phi_delib: torch.Tensor | None = None
+        if (
+            self.cfg.eigen_deliberation_steps > 0
+            and stance_feats is not None
+            and self.delib_W_st is not None
+            and self.delib_W_id is not None
+            and self.delib_W_q is not None
+            and self.delib_W_k is not None
+        ):
+            e_c = self.struct_e[cand]                        # [B, T, C, ri]
+            phi_delib = self.delib_W_st(stance_feats) + self.delib_W_id(e_c)
+            Q_d = self.delib_W_q(phi_delib)
+            K_d = self.delib_W_k(torch.cat([phi_delib, e_c], dim=-1))
+            attn_logits = (
+                torch.matmul(Q_d, K_d.transpose(-1, -2))
+                / math.sqrt(self.cfg.deliberation_dim)
+                - self.cfg.eigen_red_beta * G_c
+            )
+            A_delib = torch.softmax(attn_logits, dim=-1)     # [B, T, C, C]
+            p0 = sel_probs
+            p = p0
+            alpha = self.cfg.eigen_alpha
+            halted = torch.zeros(cand.shape[:-1], dtype=torch.bool, device=cand.device)
+            eigen_delta = torch.zeros(cand.shape[:-1], dtype=p.dtype, device=cand.device)
+            for _ in range(self.cfg.eigen_deliberation_steps):
+                p_next = (1.0 - alpha) * p0 + alpha * torch.matmul(
+                    p.unsqueeze(-2), A_delib
+                ).squeeze(-2)
+                delta = 0.5 * (p_next - p).abs().sum(dim=-1)
+                active = ~halted
+                p = torch.where(active.unsqueeze(-1), p_next, p)
+                eigen_delta = torch.where(active, delta, eigen_delta)
+                if self.cfg.eigen_halt_tol > 0.0:
+                    halted = halted | (delta < self.cfg.eigen_halt_tol)
+            sel_probs = p
+            if self.cfg.eigen_weight_dispatch:
+                # Re-apply vote_temperature to eigen-consensus log-probs so
+                # entropy calibration stays decoupled from selection sharpness.
+                tiny = torch.finfo(p.dtype).tiny
+                weight_probs = torch.softmax(
+                    p.clamp_min(tiny).log() * (sel_T / self.cfg.vote_temperature),
+                    dim=-1,
                 )
-                maxcos = torch.maximum(maxcos, (stance_c @ st.transpose(-1, -2)).squeeze(-1))
+
+        # Peer election inside the shortlist.
+        if not self.cfg.compact_observers and self.W_q is not None:
+            P_all = self.a_pos @ self.W_q.weight.T           # [E, r]
+            Pc = P_all[cand]                                 # [B, T, K, r]
+            L0_local = Pc @ Pc.transpose(-1, -2) / math.sqrt(self.cfg.observer_dim)
+            rep_slot = L0_local.mean(dim=-2).argmax(-1)      # [B, T]
+            r = Pc.shape[-1]
+            rep_state = Pc.gather(
+                -2, rep_slot.unsqueeze(-1).unsqueeze(-1).expand(-1, -1, 1, r)
+            ).squeeze(-2)
+        else:
+            endorse = A_delib.mean(dim=-2) if A_delib is not None else G_c.mean(dim=-2)
+            rep_slot = endorse.argmax(-1)
+            rep_src = phi_delib if phi_delib is not None else self.struct_e[cand]
+            r = rep_src.shape[-1]
+            rep_state = rep_src.gather(
+                -2, rep_slot.unsqueeze(-1).unsqueeze(-1).expand(-1, -1, 1, r)
+            ).squeeze(-2)
+        rep_idx = cand.gather(-1, rep_slot.unsqueeze(-1)).reshape(-1)  # [B*T]
+
+        # Election: Pillar 2b Gram-Schmidt Blind-Spot OMP vs V4 greedy maxcos.
+        picked = torch.zeros(cand.shape, dtype=torch.bool, device=cand.device)
+        sel: list[torch.Tensor] = []
+        blind_spot_residual: torch.Tensor | None = None
+        halt_masks: list[torch.Tensor] | None = (
+            [] if (self.cfg.blind_spot_omp and self.cfg.blind_spot_halt_tol > 0.0) else None
+        )
+
+        if self.cfg.blind_spot_omp and x is not None:
+            x_hat = F.normalize(x.to(stance_all.dtype), dim=-1)
+            c0 = (x_hat @ stance_all.T).gather(-1, cand)     # [B, T, C]
+            res_c = c0
+            rho = torch.ones(cand.shape[:-1], dtype=c0.dtype, device=cand.device)
+            u_cols: list[torch.Tensor] = []
+            lam_b = (
+                lam_r.to(device=cand.device, dtype=sel_probs.dtype).clamp(0.0, 1.0).unsqueeze(-1)
+                if torch.is_tensor(lam_r)
+                else min(max(float(lam_r), 0.0), 1.0)
+            )
+            for i in range(k):
+                if i == 0:
+                    adj = sel_probs
+                else:
+                    blind_p = torch.softmax(res_c / sel_T, dim=-1)
+                    adj = (1.0 - lam_b) * sel_probs + lam_b * blind_p
+                    adj = adj.masked_fill(picked, float("-inf"))
+                slot = adj.argmax(-1)                        # [B, T]
+                sel.append(slot)
+                picked = picked | F.one_hot(slot, C).bool()
+                if halt_masks is not None:
+                    if i >= self.cfg.min_active_experts:
+                        halt_masks.append(rho < self.cfg.blind_spot_halt_tol)
+                    else:
+                        halt_masks.append(torch.zeros_like(rho, dtype=torch.bool))
+                # Gram-Schmidt orthogonalization strictly in [B, T, C]
+                g = G_c.gather(
+                    -1, slot.unsqueeze(-1).unsqueeze(-1).expand(-1, -1, C, 1)
+                ).squeeze(-1)
+                num = g
+                norm_sq = torch.ones_like(rho)
+                for u_m in u_cols:
+                    r_m = u_m.gather(-1, slot.unsqueeze(-1)).squeeze(-1)
+                    num = num - u_m * r_m.unsqueeze(-1)
+                    norm_sq = norm_sq - r_m * r_m
+                inv_norm = norm_sq.clamp_min(1e-6).rsqrt()
+                u_j = num * inv_norm.unsqueeze(-1)
+                alpha_j = res_c.gather(-1, slot.unsqueeze(-1)).squeeze(-1) * inv_norm
+                res_c = res_c - alpha_j.unsqueeze(-1) * u_j
+                rho = (rho - alpha_j * alpha_j).clamp(0.0, 1.0)
+                u_cols.append(u_j)
+            blind_spot_residual = rho
+        else:
+            maxcos = torch.zeros_like(sel_probs)
+            lam_eff = (
+                lam_r.to(device=cand.device, dtype=sel_probs.dtype).unsqueeze(-1)
+                if torch.is_tensor(lam_r)
+                else float(lam_r)
+            )
+            for i in range(k):
+                adj = (
+                    sel_probs
+                    if i == 0
+                    else sel_probs * (1.0 - lam_eff * maxcos).clamp_min(0.0)
+                )
+                if i:
+                    adj = adj.masked_fill(picked, float("-inf"))
+                slot = adj.argmax(-1)
+                sel.append(slot)
+                picked = picked | F.one_hot(slot, C).bool()
+                if i + 1 < k:
+                    cos_row = G_c.gather(
+                        -1, slot.unsqueeze(-1).unsqueeze(-1).expand(-1, -1, C, 1)
+                    ).squeeze(-1)
+                    maxcos = torch.maximum(maxcos, cos_row)
+
         sel_slots = torch.stack(sel, dim=-1)
-
         expert_idx = cand.gather(-1, sel_slots)
-        probs_sel = probs.gather(-1, sel_slots)
-        # A per-token target mass lives on the [B, T] grid; lift it onto k.
+        probs_sel = weight_probs.gather(-1, sel_slots)
+        if halt_masks is not None:
+            keep = (~torch.stack(halt_masks, dim=-1)).to(probs_sel.dtype)
+            probs_sel = probs_sel * keep
         mass = target_mass.unsqueeze(-1) if torch.is_tensor(target_mass) else target_mass
-        weights = probs_sel / probs_sel.sum(dim=-1, keepdim=True) * mass
-        return ElectResult(expert_idx, weights, rep_idx, rep_state, _norm_entropy(weights))
+        tiny = torch.finfo(probs_sel.dtype).tiny
+        weights = probs_sel / probs_sel.sum(dim=-1, keepdim=True).clamp_min(tiny) * mass
+        return ElectResult(
+            expert_idx,
+            weights,
+            rep_idx,
+            rep_state,
+            _norm_entropy(weights),
+            blind_spot_residual,
+            eigen_delta,
+        )
 
-    def update_ema_win(self, expert_idx: torch.Tensor) -> None:
+    def update_ema_win(
+        self,
+        expert_idx: torch.Tensor,
+        *,
+        stationary: bool | None = None,
+    ) -> None:
         """Fold one batch of selections ``expert_idx [.., k]`` into ``ema_win``.
 
-        ``ema_win <- ema_win * cfg.ema_win_decay + bincount(counts per token)``:
-        every assignment slot contributes ``1 / expert_idx.numel()``, so
-        ``ema_win[e]`` is the decayed share of assignment slots expert ``e`` won
-        — batch-, length- and ``k``-invariant, and summing to 1 over experts for a
-        fresh buffer. ``ema_win_decay < 1`` lets a long chat forget early wins;
-        ``1.0`` makes the buffer a plain running mean of slot shares. The shape
-        is ``[.., k]`` with arbitrary leading dims — the router hands it only
-        the routed rows, ``[n_routed, k]`` — since the count flattens them all.
+        When ``stationary`` is True (or ``cfg.normalize_memory_updates``),
+        applies the true bounded EMA ``ema_win * decay + (1 - decay) * share``
+        so ``sum(ema_win) <= 1`` regardless of step count.
         """
         n = expert_idx.numel()
         if n == 0:
-            return                                  # fully silent grid selects nothing
+            return
         counts = torch.bincount(expert_idx.reshape(-1), minlength=self.cfg.num_experts)
-        # out-of-place: stage A read ema_win under grad; keep its saved
-        # version intact (see observe_update).
-        self.ema_win = self.ema_win.mul(self.cfg.ema_win_decay).add(
-            counts.to(self.ema_win.dtype) / n)
+        share = counts.to(self.ema_win.dtype) / n
+        use_stat = self.cfg.normalize_memory_updates if stationary is None else stationary
+        if use_stat:
+            self.ema_win = self.ema_win.mul(self.cfg.ema_win_decay).add(
+                share, alpha=1.0 - self.cfg.ema_win_decay
+            )
+        else:
+            self.ema_win = self.ema_win.mul(self.cfg.ema_win_decay).add(share)
 
     @torch.no_grad()
-    def observe_update(self, votes: torch.Tensor) -> None:
+    def observe_update(
+        self,
+        votes: torch.Tensor,
+        *,
+        normalize: bool | None = None,
+    ) -> None:
         """Fold co-observation ``votes [.., E]`` into the alliance memory.
 
-        ``rel_mem <- cfg.gamma_rel * rel_mem + cfg.eta_rel * sym(Vᵀ V)`` with
-        ``V`` the votes flattened to ``[rows, E]``, so the ``E × E`` update is
-        the sum of every row's outer product: experts observed on the same token
-        strengthen their link, and ``gamma_rel < 1`` keeps that link bounded
-        over a long chat instead of growing without limit. ``sym(M) = (M + Mᵀ) / 2``
-        is the symmetrization, so ``rel_mem`` stays exactly symmetric — alliance
-        is a relation, not a direction — and :meth:`stage_a_scores`' affinity
-        term reads the same value in both slots.
-
-        ``votes`` may be hard (one-hot rows of a selection) or soft (probability
-        rows); both reduce to the same co-occurrence sum. This is a streaming
-        memory write, never part of the autograd graph, hence ``no_grad``.
+        When ``normalize`` is True (or ``cfg.normalize_memory_updates``), divides
+        ``Vᵀ V`` by the number of token rows ``N`` so the update is invariant to
+        chunk/sequence length (matching prefill ``T=512`` with decode ``T=1``)
+        and strictly bounded.
         """
         flat = votes.reshape(-1, self.cfg.num_experts).to(self.rel_mem.dtype)
+        n_rows = flat.shape[0]
+        if n_rows == 0:
+            return
         m = flat.T @ flat
+        use_norm = self.cfg.normalize_memory_updates if normalize is None else normalize
+        if use_norm:
+            m = m / n_rows
         m = (m + m.T) / 2
-        # out-of-place: stage A's affinity matmul saved the previous
-        # rel_mem for backward; an in-place write bumps its version and
-        # breaks training backward / checkpoint recompute.
         self.rel_mem = self.rel_mem.mul(self.cfg.gamma_rel).add(
-            m, alpha=self.cfg.eta_rel)
+            m, alpha=self.cfg.eta_rel
+        )
 
     @torch.no_grad()
-    def reset_session(self) -> None:
-        """Restore ``rel_mem`` from ``rel_mem_base`` bitwise.
-
-        The session layer of the two-timescale memory is dropped; the base layer
-        (the alliance prior the pack was built with, persisted in
-        ``observers.safetensors``) stays untouched — calibration fits the poles
-        and never writes it — so an eval arm starts from that prior instead of
-        from whatever the previous chat co-observed.
-        """
+    def reset_session(self, *, reset_ema: bool = False) -> None:
+        """Restore ``rel_mem`` from ``rel_mem_base`` bitwise (and optionally zero ``ema_win``)."""
         self.rel_mem.copy_(self.rel_mem_base)
+        if reset_ema:
+            self.ema_win.zero_()
 
 
 class LayerRoute(NamedTuple):
@@ -449,24 +711,21 @@ class LayerRoute(NamedTuple):
     weights: torch.Tensor
     skipped: torch.Tensor
     irritation: torch.Tensor
+    fast_state: FastMemoryState | None = None
+    blind_spot_residual: torch.Tensor | None = None
+    eigen_delta: torch.Tensor | None = None
 
 
 class ElectResult(NamedTuple):
-    """Stage B1 election outcome for a ``[B, T]`` token grid.
-
-    ``expert_idx [B, T, k]`` (long) and ``weights [B, T, k]`` (float32,
-    renormalized to ``target_mass``) are the elected committee; ``rep_idx
-    [B*T]`` (long) is each token grid cell's best-endorsed candidate id and
-    ``rep_state [B, T, observer_dim]`` its observer-space pole; ``entropy
-    [B, T]`` is the normalized committee entropy ``I_L`` handed forward as
-    irritation.
-    """
+    """Stage B1 election outcome for a ``[B, T]`` token grid."""
 
     expert_idx: torch.Tensor
     weights: torch.Tensor
     rep_idx: torch.Tensor
     rep_state: torch.Tensor
     entropy: torch.Tensor
+    blind_spot_residual: torch.Tensor | None = None
+    eigen_delta: torch.Tensor | None = None
 
 
 class CompetenceSenate(nn.Module):
@@ -589,17 +848,19 @@ class LuhmannRouter(nn.Module):
         self,
         layer: int,
         irritation_in: torch.Tensor | float | None,
-    ) -> float:
-        """Stance-repulsion strength for ``layer``'s election.
+    ) -> float | torch.Tensor:
+        """Stance-repulsion / blind-spot strength for ``layer``'s election.
 
-        Plain ``cfg.lambda_repulse`` at layer 0 (no predecessor to be irritated
-        by), with ``irritation_in`` absent, or with coupling off; otherwise the
-        spec's coupling ``λ_r(L+1) = λ_r * (1 + β_irr * I_L)`` read from the
-        previous layer's committee entropy.
+        Accepts either a scalar float or a per-token ``[B, T]`` irritation
+        tensor (zero GPU→CPU sync, 100% causal per token).
         """
+        base = self.cfg.lambda_blind if self.cfg.blind_spot_omp else self.cfg.lambda_repulse
         if layer == 0 or irritation_in is None or not self.cfg.irritation_coupling:
-            return self.cfg.lambda_repulse
-        return self.cfg.lambda_repulse * (1.0 + self.cfg.beta_irr * float(irritation_in))
+            return base
+        if torch.is_tensor(irritation_in) and irritation_in.ndim > 0:
+            return base * (1.0 + self.cfg.beta_irr * irritation_in.detach())
+        val = float(irritation_in.detach()) if torch.is_tensor(irritation_in) else float(irritation_in)
+        return base * (1.0 + self.cfg.beta_irr * val)
 
     def forward_layer(
         self,
@@ -609,23 +870,9 @@ class LuhmannRouter(nn.Module):
         history_mask: torch.Tensor | None = None,
         stock_probs: torch.Tensor | None = None,
         irritation_in: torch.Tensor | float | None = None,
+        fast_state: FastMemoryState | None = None,
     ) -> LayerRoute:
-        """Route float32 ``x [B, T, H]`` through ``layer``'s observer pack.
-
-        ``stock_probs`` are the native router's **softmax probabilities**, not
-        logits (``[B, T, num_experts]``). When present, the election
-        renormalizes the selected weights to that tensor's top-``top_k`` mass
-        per token instead of 1, keeping routed expert energy at the stock
-        level; when absent the weights sum to 1. ``history_mask`` feeds the
-        Stage A fatigue scan, ``irritation_in`` the previous layer's entropy
-        into :meth:`lambda_repulsion`.
-
-        With ``cfg.stock_router`` set, clarity, the gate, the screen and the
-        election are bypassed entirely: the layer replays
-        ``stock_probs.topk(top_k)`` renormalized to sum 1, nothing is silent,
-        and no observer memory moves. That mode has no observer path to fall
-        back on, so omitting ``stock_probs`` raises :class:`ValueError`.
-        """
+        """Route float32 ``x [B, T, H]`` through ``layer``'s observer pack."""
         pack = self.packs[layer]
         k = self.cfg.top_k
 
@@ -643,26 +890,37 @@ class LuhmannRouter(nn.Module):
             self._routed_tokens += int(skipped.numel())
             return LayerRoute(top.indices, weights, skipped, _norm_entropy(weights))
 
-        d = pack.clarity(x)
-        skipped = pack.resonance_skip(_standardize_d(d))
+        d, s_pos, s_neg = pack.clarity_components(x)
+        dn = _standardize_d(d)
+        skipped = pack.resonance_skip(dn, irritation_in=irritation_in)
         skips = int(skipped.sum())                       # the only device->host sync
         routed_n = skipped.numel() - skips
         self._silence_skips += skips
         self._routed_tokens += routed_n
 
         if routed_n == 0:
-            # Whole grid in silence: no expert selection is computed at all,
-            # and with no selection event no observer memory is touched.
             prefix = d.shape[:-1]
             empty_idx = torch.zeros(prefix + (0,), dtype=torch.long, device=d.device)
             empty_w = torch.zeros(prefix + (0,), dtype=torch.float32, device=d.device)
             irritation = torch.zeros(prefix, dtype=torch.float32, device=d.device)
-            pack._last_rep = None       # no election ran: no senate feed
-            return LayerRoute(empty_idx, empty_w, skipped, irritation)
+            pack._last_rep = None
+            return LayerRoute(empty_idx, empty_w, skipped, irritation, fast_state)
 
-        # Stage A screen and Stage B1 election; stage_a_scores is computed
-        # once and re-gathered at the candidate slots rather than recomputed.
-        s = pack.stage_a_scores(d, history_mask=history_mask)
+        # Pillar 1: Sequence-scoped causal fast memory (identical train == eval)
+        fast_aff = fast_mu = fast_fat = next_fast = None
+        if self.cfg.fast_memory_mode != "off":
+            fast_aff, fast_mu, fast_fat, next_fast = pack.causal_fast_memory(
+                dn, fast_state=fast_state
+            )
+
+        # Stage A screen
+        s = pack.stage_a_scores(
+            d,
+            history_mask=history_mask,
+            fast_affinity=fast_aff,
+            fast_mu=fast_mu,
+            fast_fatigue=fast_fat,
+        )
         n_cand = min(self.cfg.local_candidates, s.shape[-1])
         cand = torch.topk(s, n_cand, dim=-1).indices
         cand_scores = s.gather(-1, cand)
@@ -671,33 +929,71 @@ class LuhmannRouter(nn.Module):
         else:
             target_mass = 1.0
         lam_r = self.lambda_repulsion(layer, irritation_in)
-        res = pack.elect(cand_scores, cand, lam_r, target_mass)
 
-        # Stage B2 feed: pool this layer's elected rep over the token grid.
-        # elect runs on every candidate row regardless of the resonance gate
-        # zeroing silent rows' weights, so rep_state exists even for a
-        # partially silent grid — captured as-is. Training forwards only: an
-        # eval forward clears the attribute so senate_loss() never sees a
-        # stale autograd graph.
+        # Build compact 5-D per-candidate token-conditioned stances for Pillar 4
+        stance_feats: torch.Tensor | None = None
+        if self.cfg.eigen_deliberation_steps > 0:
+            dn_c = dn.gather(-1, cand)
+            mp_c = _standardize_d(s_pos).gather(-1, cand)
+            mn_c = _standardize_d(s_neg).gather(-1, cand)
+            if fast_mu is not None:
+                occ_c = fast_mu.gather(-1, cand)
+            else:
+                occ_c = pack.ema_win[cand]
+            if fast_aff is not None:
+                aff_c = fast_aff.gather(-1, cand)
+            else:
+                aff_c = torch.zeros_like(dn_c)
+            stance_feats = torch.stack([dn_c, mp_c, mn_c, occ_c, aff_c], dim=-1)
+
+        res = pack.elect(
+            cand_scores,
+            cand,
+            lam_r,
+            target_mass,
+            x=x,
+            stance_feats=stance_feats,
+        )
+
         if self.training:
             pack._last_rep = res.rep_state.mean(dim=(0, 1))
         else:
             pack._last_rep = None
 
-        # A partially silent grid keeps dense [B, T, top_k] tensors; zeroing the
-        # silent rows' weights leaves those tokens with no routed expert mass, so
-        # downstream dispatch must mask on skipped or on the weights.
         weights = res.weights * (~skipped).unsqueeze(-1)
-        # Only rows that actually dispatch a routed expert are selection
-        # events: silent rows feed neither the win-rate memory nor the alliance
-        # memory. Each routed committee becomes one vote row over all E experts,
-        # so observe_update's outer products strengthen co-dispatched pairs.
+        # Pillar 3: Per-token causal excess-ambiguity irritation on device
+        if self.cfg.per_token_irritation:
+            sel_T = (
+                1.0
+                if self.cfg.selection_temperature is None
+                else self.cfg.selection_temperature
+            )
+            h_stage_a = _norm_entropy(torch.softmax(cand_scores / sel_T, dim=-1))
+            irr = h_stage_a
+            if res.blind_spot_residual is not None:
+                irr = 0.5 * irr + 0.5 * res.blind_spot_residual
+            if res.eigen_delta is not None:
+                irr = (0.75 * irr + 0.25 * res.eigen_delta).clamp(0.0, 1.0)
+            irritation_out = irr.clamp(0.0, 1.0)
+        else:
+            irritation_out = res.entropy
+
+        # Session-memory writes (disabled when fast_memory_mode handles sequence
+        # closure functionally or when session_memory is explicitly False).
         sel = res.expert_idx[~skipped]                       # [n_routed, k]
-        if self.session_memory:
+        if self.session_memory and self.cfg.fast_memory_mode == "off":
             votes = F.one_hot(sel, self.cfg.num_experts).sum(dim=1).float()
             pack.observe_update(votes)
             pack.update_ema_win(sel)
-        return LayerRoute(res.expert_idx, weights, skipped, res.entropy)
+        return LayerRoute(
+            res.expert_idx,
+            weights,
+            skipped,
+            irritation_out,
+            next_fast,
+            res.blind_spot_residual,
+            res.eigen_delta,
+        )
 
     def senate_loss(self) -> torch.Tensor | None:
         """Stage B2 cross-layer specialization loss for the last forward pass.
@@ -722,20 +1018,15 @@ class LuhmannRouter(nn.Module):
             return None
         return self.cfg.senate_loss_coef * loss
 
-    def reset_session(self) -> None:
+    def reset_session(self, *, reset_ema: bool = False) -> None:
         """Drop every pack's session memory and zero the router counters.
 
         ``rel_mem`` returns to ``rel_mem_base`` bitwise in every layer and the
-        silence counters restart: an eval arm or a benchmark pass starts from the
-        alliance prior rather than from the previous chat's co-observations.
-        ``rel_mem_base`` (that prior — set at pack construction, persisted by
-        :func:`ferd_35b_a3b.ridge.save_observers`, never written by calibration),
-        ``ema_win`` and the parameters are deliberately untouched — the win-rate
-        prior is the slower timescale and survives a session boundary, so a
-        replay needs a freshly constructed router, not a reset one.
+        silence counters restart. Pass ``reset_ema=True`` to also zero
+        ``ema_win`` for bit-exact train/eval regime resets.
         """
         for pack in self.packs:
-            pack.reset_session()
+            pack.reset_session(reset_ema=reset_ema)
         self._silence_skips = 0
         self._routed_tokens = 0
 

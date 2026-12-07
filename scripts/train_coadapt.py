@@ -79,6 +79,11 @@ def _make_router(cfg: FerdConfig, observers_path: str | None,
     for pack in router.packs:
         pack.a_pos.requires_grad_(True)
         pack.a_neg.requires_grad_(True)
+        # Compact V5 deliberation heads (~2.5 MiB total) train cheaply alongside poles.
+        for sub_name in ("delib_W_st", "delib_W_id", "delib_W_q", "delib_W_k"):
+            sub = getattr(pack, sub_name, None)
+            if sub is not None:
+                sub.weight.requires_grad_(True)
     router.eval()
     router.session_memory = False
     return router
@@ -104,6 +109,13 @@ class CoadaptHarness:
         # stance cosine of the pack's active poles).
         self._ent_sum = self._stance_sum = 0.0
         self._stat_n = 0
+        self._logged_layers: set[int] = set()
+
+    def begin_micro(self) -> None:
+        """Reset per-micro-batch layer tracking so gradient-checkpoint recompute
+        never double-counts ``h_mean`` / ``stance_cos``."""
+        self._logged_layers.clear()
+        self._irr.clear()
 
     def pop_metrics(self) -> dict:
         if not self._stat_n:
@@ -132,20 +144,22 @@ class CoadaptHarness:
                 irritation_in=self._irr.get(i - 1),
             )
             routed = ~route.skipped
-            # forward_layer takes the prior layer's irritation as a scalar
-            # (float(irritation_in)), so the chain carries no gradient here.
-            self._irr[i] = (
-                float(route.irritation[routed].mean())
-                if bool(routed.any()) else None
-            )
-            with torch.no_grad():
-                scored_w = route.weights[routed]
-                scored_idx = route.expert_idx[routed]
-                if scored_w.numel():
-                    self._ent_sum += ev._mean_entropy(scored_w)
-                    self._stance_sum += ev._mean_stance_cos(
-                        self.router.packs[i], scored_idx)
-                    self._stat_n += 1
+            if not bool(routed.any()):
+                self._irr[i] = None
+            elif self.cfg.per_token_irritation:
+                self._irr[i] = route.irritation.detach() * routed.to(route.irritation.dtype)
+            else:
+                self._irr[i] = float(route.irritation[routed].detach().mean())
+            if i not in self._logged_layers:
+                self._logged_layers.add(i)
+                with torch.no_grad():
+                    scored_w = route.weights[routed]
+                    scored_idx = route.expert_idx[routed]
+                    if scored_w.numel():
+                        self._ent_sum += ev._mean_entropy(scored_w)
+                        self._stance_sum += ev._mean_stance_cos(
+                            self.router.packs[i], scored_idx)
+                        self._stat_n += 1
             return (logits, route.weights.to(logits.dtype), route.expert_idx)
         return hook
 
@@ -225,6 +239,8 @@ def _start_mem_thread(interval: float = 10.0):
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="ferd-coadapt")
     p.add_argument("--model", default=DEFAULT_MODEL_ID)
+    p.add_argument("--arm", default=TRAIN_ARM, choices=list(ev.ARMS),
+                   help="routing arm to co-adapt (default luhmann_v4_committee40)")
     p.add_argument("--corpus-file", required=True)
     p.add_argument("--observers", default="checkpoints/observers.safetensors")
     p.add_argument("--steps", type=int, default=150)
@@ -289,8 +305,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     cfg = FerdConfig.from_pretrained(args.model)
-    ev._apply_overrides(cfg, ev.ARMS[TRAIN_ARM])
-    apply_tunings(cfg, TRAIN_ARM, tunings)
+    ev._apply_overrides(cfg, ev.ARMS[args.arm])
+    apply_tunings(cfg, args.arm, tunings)
 
     tokenizer, model = _load_model(args)
     layers = _decoder_layers(model)
@@ -317,25 +333,23 @@ def main(argv: list[str] | None = None) -> int:
         torch.cuda.set_per_process_memory_fraction(0.95)
 
     router = _make_router(cfg, args.observers, dev)
-    obs_trainable: list[torch.Parameter] = []
-    for pack in router.packs:
-        obs_trainable += [pack.a_pos, pack.a_neg]
+    obs_trainable: list[torch.nn.Parameter] = [
+        p_ for p_ in router.parameters() if p_.requires_grad
+    ]
     lora = ExpertLoRA(cfg, rank=args.lora_rank, alpha=args.lora_alpha)
     lora.to(dev)
-    lora.attach(layers)
     step0 = args.step_offset
     if args.resume_coadapt:
-        # warm start: LoRA deltas + fitted poles from the previous round;
-        # copy_ into the existing parameters keeps grad flags and optimizer
-        # identity intact.
         if not Path(args.resume_coadapt).exists():
             print(f"ferd-coadapt: no resume checkpoint at "
                   f"{args.resume_coadapt}", file=sys.stderr)
             return 2
-        resumed = load_coadapt(args.resume_coadapt, lora, router, layers)
+        resumed = load_coadapt(args.resume_coadapt, lora, router, layers,
+                               attach=False)
         step0 = max(step0, resumed)
         print(f"ferd-coadapt: warm-started from {args.resume_coadapt} "
               f"(step {resumed})", flush=True)
+    lora.attach(layers)
 
     opt = torch.optim.AdamW([
         {"params": list(lora.parameters()), "lr": args.lr_lora,
@@ -367,11 +381,11 @@ def main(argv: list[str] | None = None) -> int:
     losses: list[float] = []
     print(f"ferd-coadapt: {sum(p_.numel() for p_ in lora.parameters())} lora "
           f"params, {sum(p_.numel() for p_ in router.parameters())} obs "
-          f"params, {len(chunks)} corpus chunks, arm {TRAIN_ARM}", flush=True)
+          f"params, {len(chunks)} corpus chunks, arm {args.arm}", flush=True)
     try:
         for step in range(1, args.steps + 1):
             opt.zero_grad(set_to_none=True)
-            router.reset_session()
+            router.reset_session(reset_ema=True)
             micro = 0.0
             for m_ in range(args.grad_accum):
                 if m_ and torch.cuda.is_available():
@@ -380,6 +394,7 @@ def main(argv: list[str] | None = None) -> int:
                     # died on a contiguous request with 1.4 GiB free but
                     # split. Reset cached segments between micros.
                     torch.cuda.empty_cache()
+                harness.begin_micro()
                 x = next(stream).unsqueeze(0).to(dev)
                 out = model(x)
                 loss, _ = chunked_ce(out.logits, x, chunks=8)
@@ -425,7 +440,7 @@ def main(argv: list[str] | None = None) -> int:
     peak_mib = ((torch.cuda.max_memory_allocated() if torch.cuda.is_available()
                  else 0) >> 20)
     print(json.dumps({
-        "arm": TRAIN_ARM, "steps": args.steps,
+        "arm": args.arm, "steps": args.steps,
         "loss_start": losses[0], "loss_end": losses[-1],
         "lora_params": sum(p_.numel() for p_ in lora.parameters()),
         "obs_params": sum(p_.numel() for p_ in router.parameters()),

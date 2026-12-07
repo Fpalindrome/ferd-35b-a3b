@@ -67,6 +67,13 @@ ARMS: dict[str, dict] = {
     "luhmann_v4_silent_gate": {"resonance_threshold": 0.05},
     "luhmann_first_order": {"local_candidates": 8},
     "random8": {"expert_selection": "random"},
+    "luhmann_v5_blindspot": {
+        "selection_temperature": 1.0,
+        "blind_spot_omp": True,
+        "per_token_irritation": True,
+        "normalize_memory_updates": True,
+    },
+    "luhmann_v5_autopoietic": {"autopoietic_mode": True},
 }
 
 # Benchmark ladder per spec section 5; every bench gets its own subprocess
@@ -186,7 +193,9 @@ def run_bench(bench: str, runner, *, ctx_len: int | None = None,
                 "was given: pass --ctx-len"
             )
         cmd = [
-            tok.replace("{arm}", bench).replace("{ctx_len}", str(ctx_len))
+            tok.replace("{bench}", bench)
+            .replace("{arm}", bench)
+            .replace("{ctx_len}", str(ctx_len))
             for tok in cmd
         ]
         env = dict(os.environ, FERD_ARM=arm) if arm else None
@@ -243,7 +252,11 @@ def _apply_overrides(cfg: FerdConfig, overrides: dict) -> dict:
     fields (e.g. ``expert_selection``) are returned for the harness/runner."""
     known = {f.name for f in fields(FerdConfig)}
     extra: dict = {}
+    if overrides.get("autopoietic_mode"):
+        cfg.apply_autopoietic_preset()
     for key, val in overrides.items():
+        if key == "autopoietic_mode":
+            continue
         if key in known:
             setattr(cfg, key, val)
         else:
@@ -322,11 +335,12 @@ def _run_dry_tiny(args: argparse.Namespace, overrides: dict) -> int:
             # exactly like weights/expert_idx; an all-silent grid hands
             # no irritation to the next layer.
             routed_rows = ~route.skipped
-            irritation = (
-                route.irritation[routed_rows].mean()
-                if bool(routed_rows.any())
-                else None
-            )
+            if not bool(routed_rows.any()):
+                irritation = None
+            elif cfg.per_token_irritation:
+                irritation = route.irritation.detach() * routed_rows.to(route.irritation.dtype)
+            else:
+                irritation = route.irritation[routed_rows].mean()
             arm_loss += _dispatch_loss(route.expert_idx, route.weights,
                                        cfg.num_experts)
             top = torch.topk(stock_probs, cfg.top_k, dim=-1)

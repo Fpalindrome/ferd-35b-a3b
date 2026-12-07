@@ -48,8 +48,9 @@ story):
    prior (ema_win)` — alliance memory between experts, decayed win-shares;
    a percentile threshold prunes candidacy.
 3. **Silence gate.** Votes below `tau_silence` abstain; vote temperature
-   and a stock-top-k entropy bound decide how much of the grid votes.
-   The `luhmann_v4_silent_gate` arm stops here (gate-only, overlap 0.97).
+   and a stock-top-k entropy bound decide committee weight sharpness.
+   `luhmann_v4_silent_gate` runs the full Stage A + Stage B1 committee
+   with `resonance_threshold = tau_silence`.
 4. **Stage B election.** A senate of representatives (`rep_idx`,
    `rep_state`) distributes dispatch mass; renormalized weights come out as
    `ElectResult(expert_idx, weights, skipped)` — electorality, not argmax.
@@ -62,9 +63,15 @@ story):
    table served by row-gather (`ple_stream.py`), reentrant activation
    checkpointing for training, per-micro-batch allocator resets.
 
-Observers: 2 × 256 × 2048 poles × 40 layers = 160 MiB fp32, plus 2 × 256²
-relational buffers. The stock trunk is never modified — `--arm stock_top8`
-is bit-exact native routing.
+Observers: the dual poles alone (`2 × 256 × 2048 × 40` fp32) are 160 MiB;
+the full V4 router with `2048×2048` `W_q`/`W_id` projections is ~1,652 MiB
+(1,610 MiB on disk). The **V5 autopoietic** preset (`autopoietic_mode=True`,
+arm `luhmann_v5_autopoietic`) drops the identity projections and uses compact
+`d_s = 64` double-contingency deliberation + Gram-Schmidt blind-spot OMP +
+sequence-scoped causal covariance memory (`R_fast`) + per-token causal
+irritation, bringing total router memory down to **~185 MiB** (saving >1.4 GiB
+VRAM) with bit-exact train/eval and prefill/decode parity. The stock trunk is
+never modified — `--arm stock_top8` is bit-exact native routing.
 
 ## The proof
 
@@ -117,7 +124,7 @@ loss 2.96 vs in-sample ladder 8.35 is that mismatch). Also: in
 co-adapted runs the JSON's `stock_ppl` is stock *routing* with the LoRA
 attached, not the gate reference.
 
-172 CPU tests pass (`make test`), no network, no CUDA.
+194 CPU tests pass (`make test`), no network, no CUDA.
 
 ## Run it yourself
 
@@ -126,7 +133,7 @@ Prerequisites: one RTX 3090 (24 GB), 64 GB DDR5, Windows or Linux, Python
 
 ```
 make install   # pip install -e ".[hf]"
-make test      # 172 CPU tests, no GPU, no network
+make test      # 194 CPU tests, no GPU, no network
 make smoke     # chat dry-run, no weights needed
 ```
 
@@ -134,11 +141,12 @@ The real pipeline (never two GPU jobs at once; expect ~12 min model paging
 the first time):
 
 ```
-python scripts/calibrate.py --collect ... && python scripts/calibrate.py --solve ...
-python scripts/run_eval_arm.py --arm luhmann_v4_committee40 --bench ppl --verdict
+python scripts/calibrate.py --corpus-file data/calib_corpus.txt --out-dir checkpoints/
+python scripts/calibrate.py --solve-only --pairs-dir pairs_v4/ --out-dir checkpoints/ --autopoietic --val-fraction 0.1
+python scripts/run_eval_arm.py --arm luhmann_v5_autopoietic --bench ppl --verdict
 python scripts/chat.py --prompt "explain second-order observation"
 python scripts/train_coadapt.py --corpus-file data/calib_corpus.txt --smoke   # 3-step memory gate
-python scripts/train_coadapt.py --corpus-file data/calib_corpus.txt           # ~23 h, ckpt @50/100/150
+python scripts/train_coadapt.py --corpus-file data/calib_corpus.txt --arm luhmann_v5_autopoietic
 ```
 
 Everything measured about the 24 GB memory path — what fails, what fits,

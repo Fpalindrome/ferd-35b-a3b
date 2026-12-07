@@ -40,12 +40,19 @@ when co-adapted weights are present.
    Buffers are updated **functionally** (never in-place — in-place writes
    broke the autograd version contract under co-adaptation, see
    `tests/test_rel_mem.py`).
-3. **silence gate** — votes below `tau_silence` go silent; `vote_temperature`
-   softens; `stock_topk_entropy` bounds the expected decision entropy.
-   The `luhmann_v4_silent_gate` arm stops here (gate-only, ov 0.97 vs stock).
-4. **stage B election** — senate representatives (`rep_idx`, `rep_state`)
-   distribute dispatch mass; output `ElectResult(expert_idx, weights,
-   skipped)` with renormalized weights (`probs_sel / Σ · mass`).
+3. **silence gate** — votes below `tau_silence` go silent (and zero-weight
+   slots skip expert GEMM/LoRA in `lora.py`); `vote_temperature` sets
+   final weight entropy, decoupled from `selection_temperature` in V5.
+   `luhmann_v4_silent_gate` runs the full Stage A + B1 committee with
+   `resonance_threshold = tau_silence`.
+4. **stage B election** — V4 runs greedy `maxcos` repulsion over the
+   precomputed `[E, E]` pole Gram (`G_c [B, T, C, C]`, eliminating the
+   160 MiB/layer `[B, T, C, H]` copy). V5 (`autopoietic_mode=True`) adds
+   compact `d_s = 64` token-conditioned double-contingency eigen-deliberation,
+   Gram-Schmidt blind-spot residual OMP (with optional early halting),
+   sequence-scoped causal `R_fast` covariance memory (bit-exact prefill ==
+   decode and train == eval), and on-device `[B, T]` causal irritation
+   coupling (`~185 MiB` total router footprint vs `~1,652 MiB` for V4).
 5. **expert execution** — sparse loop over hit experts; with LoRA: per-expert
    `delta = scale · ((x @ Aᵀ) @ Bᵀ)` added to `F.linear` on the *elected*
    subset only (never a dense `[E, T, H]` materialization).
@@ -57,7 +64,7 @@ counters — every eval arm and every chat session starts deterministic.
 
 | Path | Responsibility |
 | --- | --- |
-| `src/.../config.py` | `FerdConfig`: locked model dims + router params (`tau_silence`, `vote_temperature`, `stock_topk_entropy`, `tau_percentile`, `eta_affinity`, `gamma_rel`, `eta_rel`, `ema_win_decay`, competence-alpha). |
+| `src/.../config.py` | `FerdConfig`: locked model dims + V4/V5 router params (`resonance_threshold`, `vote_temperature`, `selection_temperature`, `eta_affinity`, `gamma_rel`, `eta_rel`, `ema_win_decay`, `autopoietic_mode`, `fast_memory_mode`, `blind_spot_omp`, `per_token_irritation`, `eigen_deliberation_steps`). |
 | `src/.../luhmann.py` | `LuhmannObserverPack` (clarity, stage A, `rel_mem`/`ema_win` buffers, `observe_update`, `update_ema_win`, `reset_session`), `LuhmannRouter`, `ElectResult`, stage-B senate election. |
 | `src/.../ridge.py` | Calibration: `collect_pairs` (X, Y_neg, Y_pos streams per layer), closed-form `ridge_solve` (centered-probability decision targets), decision-CE refine over **rotating windows**, `_topk_overlap` (the honest `decision_overlap` metric), `_calibrate_tunings`, `save_observers` / `load_observers(path, router)`. |
 | `src/.../ple_stream.py` | `ShardedTable` + `StreamingNGramEmbedding`: serve the 160,003,584×128 bf16 n-gram table by row-gather across 128 safetensors shards (`bisect` bounds as plain Python lists, `ExitStack` open/close per call — Windows mmap would commit whole shards). Bypasses the `Concatenate` weight converter that otherwise fuses a 38.1 GiB table into the load. |
@@ -110,18 +117,17 @@ ladders therefore score the opening 2044 tokens of a second corpus
 - The holdout anchor is in the *base model's* pretraining (stock ppl
   1.478), making the 1.08× ratio gate strict; arm-vs-arm gaps on the
   same window are the interpretable signal.
-- `stock_ppl` in a `--coadapt` run is stock routing **with the LoRA
-  attached** (the patched MLP forward is active during the observe
-  pass), not the gate reference.
-- Train/eval regime mismatch: `train_coadapt.py` keeps the module graph
-  in `model.train()` for activation checkpointing, and
-  `LuhmannRouter` fires `observe_update`/`update_ema_win` only while
-  `self.training` is true — so training co-adapted to evolving router
-  state, while the ladder scores `router.eval()` with updates off
-  (measured symptom: in-sample train loss 2.96 vs in-sample ladder
-  8.35). Any future co-adaptation must pick one regime (router eval
-  during training, or updates enabled at eval) before the ppl numbers
-  mean deployment behavior.
+- `stock_ppl` in a `--coadapt` run is now measured with `ExpertLoRA.detach()`
+  active during the stock observe pass, so `stock_ppl` always reflects the
+  untouched base trunk.
+- Train/eval regime parity: `forward_layer` previously wrote `rel_mem`/
+  `ema_win` in both train and eval modes (creating drift when `ema_win`
+  accumulated across 1,200 training micro-batches vs 4 eval chunks). V4
+  co-adaptation now pins `session_memory = False` in both `train_coadapt.py`
+  and `bench_real.py --coadapt` (with `reset_session(reset_ema=True)`),
+  while V5 (`autopoietic_mode=True`) uses functional sequence-scoped causal
+  `FastMemoryState` that is bit-identical between train and eval and between
+  parallel prefill and single-token decode.
 
 Measured (holdout): committee40 85.54 → +LoRA step100 6.63 → step150
 **5.01**; silent_gate + step150 5.59; stock 1.478. Routing gates hold
@@ -173,8 +179,8 @@ so `make smoke` is stable across processes.
 
 ## Conventions
 
-- Tests: CPU-only (`conftest.py` pins `CUDA_VISIBLE_DEVICES=-1`), tiny
-  dims, no network; 172 tests.
+- Tests: CPU-only (`conftest.py` pins `CUDA_VISIBLE_DEVICES=-1` and
+  `HF_HUB_OFFLINE=1`), tiny dims, no network; 194 tests.
 - Real scripts exit 2 rather than degrade silently (no CUDA, oversize
   pins, missing metrics — verdicts fail closed).
 - Eval arms report ppl, `h_mean`, `stance_cos`, tok/s and a verdict table;

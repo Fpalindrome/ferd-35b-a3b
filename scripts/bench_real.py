@@ -75,14 +75,20 @@ class ArmHarness:
         self.mode = mode
         self.rng = torch.Generator().manual_seed(seed)
         self._x: torch.Tensor | None = None
-        self._irr: dict[int, float | None] = {}
+        self._irr: dict[int, torch.Tensor | float | None] = {}
         self._ent_sum = self._stance_sum = 0.0
         self._stat_n = 0
         self.n_tokens = 0
 
+    def _router_device(self) -> torch.device:
+        for p in self.router.parameters():
+            return p.device
+        return torch.device("cpu")
+
     def pre_hook(self, i: int):
         def hook(_mod, inputs):
-            self._x = inputs[0].detach().float().cpu()
+            rdev = self._router_device()
+            self._x = inputs[0].detach().to(device=rdev, dtype=torch.float32)
             if i == 0:
                 self.n_tokens += self._x.shape[0] * self._x.shape[1]
         return hook
@@ -90,7 +96,8 @@ class ArmHarness:
     def gate_hook(self, i: int):
         def hook(_mod, _inputs, output):
             logits = output[0] if isinstance(output, tuple) else output
-            probs = torch.softmax(logits.detach().float(), dim=-1).cpu()
+            rdev = self._router_device()
+            probs = torch.softmax(logits.detach().to(device=rdev, dtype=torch.float32), dim=-1)
             probs = probs.view(self._x.shape[0], self._x.shape[1],
                                self.cfg.num_experts)
             route = self.router.forward_layer(
@@ -98,10 +105,12 @@ class ArmHarness:
                 irritation_in=self._irr.get(i - 1),
             )
             routed = ~route.skipped
-            self._irr[i] = (
-                float(route.irritation[routed].mean())
-                if bool(routed.any()) else None
-            )
+            if not bool(routed.any()):
+                self._irr[i] = None
+            elif self.cfg.per_token_irritation:
+                self._irr[i] = route.irritation.detach() * routed.to(route.irritation.dtype)
+            else:
+                self._irr[i] = float(route.irritation[routed].detach().mean())
             replacement = None
             if self.mode == "random":
                 n_rows = probs.shape[0] * probs.shape[1]
@@ -113,21 +122,28 @@ class ArmHarness:
                 scored_w = torch.full(idx.shape[:-1] + (self.cfg.top_k,),
                                       1.0 / self.cfg.top_k, dtype=torch.float32)
                 scored_idx = idx
-                replacement = (logits, scored_w.to(logits.dtype), idx)
+                replacement = (
+                    logits,
+                    scored_w.to(device=logits.device, dtype=logits.dtype),
+                    idx.to(device=logits.device),
+                )
             elif self.mode == "replace":
                 scored_idx = route.expert_idx[routed]
                 scored_w = route.weights[routed]
-                replacement = (logits, route.weights.to(logits.dtype),
-                               route.expert_idx)
+                replacement = (
+                    logits,
+                    route.weights.to(device=logits.device, dtype=logits.dtype),
+                    route.expert_idx.to(device=logits.device),
+                )
             else:  # observe: score the stock committee, replace nothing
                 top = torch.topk(probs, self.cfg.top_k, dim=-1)
                 scored_w = top.values / top.values.sum(dim=-1, keepdim=True)
                 scored_idx = top.indices
 
             if scored_w.numel():
-                self._ent_sum += ev._mean_entropy(scored_w)
+                self._ent_sum += ev._mean_entropy(scored_w.cpu())
                 self._stance_sum += ev._mean_stance_cos(
-                    self.router.packs[i], scored_idx)
+                    self.router.packs[i], scored_idx.cpu())
                 self._stat_n += 1
             return replacement
 
@@ -174,8 +190,15 @@ def _chunk_loss(model, input_ids: torch.Tensor) -> tuple[float, int]:
 
 def run_arm_bench(model, router: LuhmannRouter, cfg: FerdConfig,
                   chunks: list[torch.Tensor], arm: str, seed: int = 0,
-                  bench: str = "ppl") -> dict:
-    """Score one arm + its stock reference; return the verdict-gate metrics."""
+                  bench: str = "ppl",
+                  *, lora_handles: list | None = None) -> dict:
+    """Score one arm + its stock reference; return the verdict-gate metrics.
+
+    When ``lora_handles`` is provided (co-adapted eval), the LoRA hooks are
+    temporarily detached during the stock reference pass so ``stock_ppl``
+    always measures the untouched base trunk rather than stock routing through
+    co-adapted LoRA deltas.
+    """
     arm_mode = {"stock_top8": "observe", "random8": "random"}.get(
         arm, "replace")
     if torch.cuda.is_available():
@@ -183,7 +206,7 @@ def run_arm_bench(model, router: LuhmannRouter, cfg: FerdConfig,
     tracemalloc.start()
     t0 = time.monotonic()
     with torch.no_grad():
-        router.reset_session()
+        router.reset_session(reset_ema=True)
         harness = ArmHarness(cfg, router, arm_mode, seed=seed)
         handles = install_hooks(model, harness)
         arm_loss = arm_n = 0
@@ -201,7 +224,13 @@ def run_arm_bench(model, router: LuhmannRouter, cfg: FerdConfig,
             stock_ppl = torch.exp(torch.tensor(arm_loss / max(arm_n, 1)))
             stock_metrics = arm_metrics
         else:
-            router.reset_session()
+            saved_patched: list = []
+            if lora_handles:
+                from ferd_35b_a3b.lora import ExpertLoRA
+                saved_patched = [(ex, attr, getattr(ex, attr))
+                                 for ex, attr, _ in lora_handles]
+                ExpertLoRA.detach(lora_handles)
+            router.reset_session(reset_ema=True)
             sharness = ArmHarness(cfg, router, "observe", seed=seed)
             handles = install_hooks(model, sharness)
             stock_loss = stock_n = 0
@@ -213,6 +242,8 @@ def run_arm_bench(model, router: LuhmannRouter, cfg: FerdConfig,
             finally:
                 for h in handles:
                     h.remove()
+                for ex, attr, patched_fn in saved_patched:
+                    setattr(ex, attr, patched_fn)
             stock_metrics = sharness.finish()
             stock_ppl = float(torch.exp(torch.tensor(stock_loss / max(stock_n, 1))))
     elapsed = time.monotonic() - t0
@@ -251,8 +282,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         "train_coadapt.py; attached over --observers")
     p.add_argument("--load", choices=("auto", "bf16"), default="auto")
     p.add_argument("--offload-dir", default="offload/")
-    p.add_argument("--gpu-budget", type=int, default=22, metavar="GiB")
+    p.add_argument("--gpu-budget", type=int, default=18, metavar="GiB")
     p.add_argument("--ram-budget", type=int, default=48, metavar="GiB")
+    p.add_argument("--session-memory", action=argparse.BooleanOptionalAction,
+                   default=None,
+                   help="override LuhmannRouter.session_memory; default aligns "
+                        "with train_coadapt (False) when --coadapt is passed "
+                        "on V4 arms, True otherwise")
     p.add_argument("--trust-remote-code", action="store_true")
     p.add_argument("--seed", type=int, default=0)
     return p.parse_args(argv)
@@ -298,7 +334,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.coadapt and not Path(args.coadapt).exists():
         print(f"ferd-bench-real: no co-adapted checkpoint at {args.coadapt}; "
               "run train_coadapt.py first (the ladder must not silently score "
-              "uncor-adapted experts)", file=sys.stderr)
+              "unadapted experts)", file=sys.stderr)
         return 2
     tunings = None
     if arm != "stock_top8":
@@ -319,6 +355,16 @@ def main(argv: list[str] | None = None) -> int:
     router = LuhmannRouter(cfg)
     router.eval()
     load_observers(args.observers, router)
+    if args.session_memory is not None:
+        router.session_memory = bool(args.session_memory)
+    elif args.coadapt and cfg.fast_memory_mode == "off":
+        # Match train_coadapt._make_router regime bit-for-bit on V4 co-adapted arms.
+        router.session_memory = False
+    dev = (model.get_input_embeddings().weight.device
+           if torch.cuda.is_available() else torch.device("cpu"))
+    if torch.cuda.is_available():
+        router.to(dev)
+    lora_handles = None
     if args.coadapt:
         from safetensors import safe_open
         from ferd_35b_a3b.lora import ExpertLoRA, load_coadapt
@@ -327,22 +373,25 @@ def main(argv: list[str] | None = None) -> int:
         lora = ExpertLoRA(cfg, rank=int(meta.get("rank", 4)),
                           alpha=float(meta.get("alpha", 8.0)))
         if torch.cuda.is_available():
-            lora.to("cuda")
-        step = load_coadapt(args.coadapt, lora, router,
-                            _decoder_layers(model))
+            lora.to(dev)
+        layers = _decoder_layers(model)
+        step = load_coadapt(args.coadapt, lora, router, layers, attach=False)
+        lora_handles = lora.attach(layers)
         print(f"ferd-bench-real: attached co-adapted checkpoint "
               f"(step {step}) from {args.coadapt}", file=sys.stderr)
 
+    if args.offset_bytes == 0 and "calib" in Path(args.corpus_file).name.lower():
+        print("ferd-bench-real: WARNING scoring calibration corpus at "
+              "offset_bytes=0 (possible in-sample leakage)", file=sys.stderr)
     text = Path(args.corpus_file).read_text(encoding="utf-8")
     raw = text.encode("utf-8")[args.offset_bytes:].decode("utf-8", "ignore")
     ids = torch.tensor(tokenizer(raw, add_special_tokens=False)["input_ids"],
                        dtype=torch.long)
-    dev = (model.get_input_embeddings().weight.device
-           if torch.cuda.is_available() else torch.device("cpu"))
     metrics = run_arm_bench(model, router, cfg,
                             [c.to(dev) for c in
                              _token_chunks(ids, args.eval_tokens, args.seq_len)],
-                            arm=arm, seed=args.seed, bench=args.bench)
+                            arm=arm, seed=args.seed, bench=args.bench,
+                            lora_handles=lora_handles)
     print(json.dumps(metrics, indent=2))
     return 0
 

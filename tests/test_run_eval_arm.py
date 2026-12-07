@@ -2,8 +2,15 @@ import json, os, sys, pytest
 import run_eval_arm as ev
 
 def test_arms_registry_exact():
-    assert set(ev.ARMS) == {"stock_top8", "luhmann_v4_committee40", "luhmann_v4_silent_gate",
-                            "luhmann_first_order", "random8"}
+    assert set(ev.ARMS) == {
+        "stock_top8",
+        "luhmann_v4_committee40",
+        "luhmann_v4_silent_gate",
+        "luhmann_first_order",
+        "random8",
+        "luhmann_v5_blindspot",
+        "luhmann_v5_autopoietic",
+    }
     assert ev.ARMS["stock_top8"] == {"stock_router": True}
 
 def test_check_verdict_gates():

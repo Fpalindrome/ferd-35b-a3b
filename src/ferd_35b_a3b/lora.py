@@ -82,6 +82,12 @@ class ExpertLoRA(nn.Module):
             setattr(experts, attr, _patched_forward(self, experts, li))
         return handles
 
+    @staticmethod
+    def detach(handles: list) -> None:
+        """Restore every patched ``mlp.experts`` forward saved by :meth:`attach`."""
+        for experts, attr, original in handles:
+            setattr(experts, attr, original)
+
 
 def _patched_forward(lora: ExpertLoRA, experts: nn.Module, li: int):
     def forward(hidden_states, top_k_index, top_k_weights):
@@ -95,7 +101,11 @@ def _patched_forward(lora: ExpertLoRA, experts: nn.Module, li: int):
             top_k_weights = top_k_weights.reshape(-1, top_k_weights.shape[-1])
         final = torch.zeros_like(hidden_states)
         with torch.no_grad():
-            mask = F.one_hot(top_k_index,
+            # Zero-weight slots (operational silence or blind-spot early halt)
+            # map to the sentinel class ``num_experts``, skipping GEMM + LoRA.
+            eff_idx = torch.where(top_k_weights > 0, top_k_index,
+                                  experts.num_experts)
+            mask = F.one_hot(eff_idx,
                              num_classes=experts.num_experts + 1)
             mask = mask.permute(2, 1, 0)
             hit = torch.greater(mask.sum(dim=(-1, -2)), 0).nonzero()
@@ -127,13 +137,32 @@ def _patched_forward(lora: ExpertLoRA, experts: nn.Module, li: int):
     return forward
 
 
+def _pack_obs_keys(pack) -> tuple[str, ...]:
+    """Observer tensor names owned by ``pack`` (V4 full or V5 compact)."""
+    keys = []
+    for name in ("a_pos", "a_neg", "struct_e", "W_q.weight", "W_id.weight",
+                 "m", "rel_mem_base",
+                 "delib_W_st.weight", "delib_W_id.weight",
+                 "delib_W_q.weight", "delib_W_k.weight"):
+        cur = pack
+        ok = True
+        for part in name.split("."):
+            cur = getattr(cur, part, None)
+            if cur is None:
+                ok = False
+                break
+        if ok:
+            keys.append(name)
+    return tuple(keys)
+
+
 def save_coadapt(path, lora: ExpertLoRA, router, step: int) -> None:
     """Write LoRA + observer tensors + metadata to one safetensors file."""
     tensors: dict[str, torch.Tensor] = {}
     for k, v in lora.state_dict().items():
         tensors[f"lora.{k}"] = v.detach().to(torch.float32).cpu().contiguous()
     for L, pack in enumerate(router.packs):
-        for k in OBS_KEYS:
+        for k in _pack_obs_keys(pack):
             target = pack
             for part in k.split("."):
                 target = getattr(target, part)
@@ -144,9 +173,13 @@ def save_coadapt(path, lora: ExpertLoRA, router, step: int) -> None:
     save_file(tensors, str(path), metadata=meta)
 
 
-def load_coadapt(path, lora: ExpertLoRA, router, layers) -> int:
+def load_coadapt(path, lora: ExpertLoRA, router, layers,
+                 *, attach: bool = True) -> int:
     """Load a :func:`save_coadapt` file into ``lora``/``router`` and attach.
 
+    Copies ``rel_mem_base`` into live ``rel_mem`` (matching ``load_observers``)
+    so a freshly loaded router never routes on uninitialized session memory.
+    Pass ``attach=False`` when ``lora`` is already attached to ``layers``.
     Returns the training step the checkpoint came from.
     """
     with safe_open(str(path), framework="pt") as f:
@@ -155,17 +188,20 @@ def load_coadapt(path, lora: ExpertLoRA, router, layers) -> int:
     lora.load_state_dict({k[len("lora."):]: v
                           for k, v in tensors.items()
                           if k.startswith("lora.")})
-    for L, pack in enumerate(router.packs):
-        for k in OBS_KEYS:
-            key = f"obs.L{L}.{k}"
-            if key not in tensors:
-                raise ValueError(f"{path} has no {key}; not a co-adapted "
-                                 "observer checkpoint")
-            target = pack
-            for part in k.split(".")[:-1]:
-                target = getattr(target, part)
-            getattr(target, k.split(".")[-1]).data.copy_(tensors[key])
-    lora.attach(layers)
+    with torch.no_grad():
+        for L, pack in enumerate(router.packs):
+            for k in _pack_obs_keys(pack):
+                key = f"obs.L{L}.{k}"
+                if key not in tensors:
+                    raise ValueError(f"{path} has no {key}; not a co-adapted "
+                                     "observer checkpoint")
+                target = pack
+                for part in k.split(".")[:-1]:
+                    target = getattr(target, part)
+                getattr(target, k.split(".")[-1]).data.copy_(tensors[key])
+            pack.rel_mem.copy_(pack.rel_mem_base)
+    if attach:
+        lora.attach(layers)
     return int(meta.get("step", 0))
 
 

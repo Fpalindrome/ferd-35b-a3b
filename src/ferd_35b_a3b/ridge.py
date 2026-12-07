@@ -36,22 +36,69 @@ from safetensors.torch import load_file, save_file
 
 from .luhmann import LuhmannRouter, _norm_entropy, _standardize_d
 
-__all__ = ["ridge_solve", "collect_pairs", "calibrate", "save_observers", "load_observers"]
+__all__ = [
+    "ridge_solve",
+    "init_struct_from_svd",
+    "collect_pairs",
+    "calibrate",
+    "save_observers",
+    "load_observers",
+]
 
-#: Per-pack tensors a saved observer file must carry, in the order the pack
-#: holds them: the fitted poles, the signature and the two projections that
-#: put it in observer space, the fixed identity embedding, and the base alliance
-#: prior a session reset restores (calibration never writes that buffer).
+#: Per-pack tensors a saved V4 observer file carries.
 _PACK_TENSORS = ("a_pos", "a_neg", "struct_e", "W_q.weight", "W_id.weight", "m",
                  "rel_mem_base")
 
+#: All candidate per-pack tensors across V4 full and V5 compact/deliberation packs.
+_ALL_PACK_TENSORS = (
+    "a_pos", "a_neg", "struct_e", "W_q.weight", "W_id.weight", "m",
+    "rel_mem_base",
+    "delib_W_st.weight", "delib_W_id.weight",
+    "delib_W_q.weight", "delib_W_k.weight",
+)
+
 
 def _pack_tensor(pack, name: str) -> Tensor:
-    """``pack`` attribute for a :data:`_PACK_TENSORS` name (dotted = submodule)."""
+    """``pack`` attribute for a tensor name (dotted = submodule)."""
     if "." in name:
         module, attr = name.split(".", 1)
         return getattr(getattr(pack, module), attr)
     return getattr(pack, name)
+
+
+def _pack_tensors_for(pack) -> tuple[str, ...]:
+    """Return the persisted tensor names actually owned by ``pack``."""
+    out = []
+    for name in _ALL_PACK_TENSORS:
+        if "." in name:
+            mod, attr = name.split(".", 1)
+            sub = getattr(pack, mod, None)
+            if sub is not None and getattr(sub, attr, None) is not None:
+                out.append(name)
+        elif getattr(pack, name, None) is not None:
+            out.append(name)
+    return tuple(out)
+
+
+@torch.no_grad()
+def init_struct_from_svd(pack, source: Tensor | None = None) -> Tensor:
+    """Initialize ``pack.struct_e [E, rank_identity]`` via truncated SVD.
+
+    Extracts the top-``rank_identity`` left singular vectors weighted by
+    singular values from ``source`` (default ``pack.a_pos``) and L2-normalizes
+    each expert's identity vector — grounding structural identities in the
+    fitted distinction geometry rather than near-constant random noise.
+    """
+    mat = (pack.a_pos if source is None else source).detach().to(torch.float32)
+    E = mat.shape[0]
+    ri = pack.struct_e.shape[1]
+    U, S, _ = torch.linalg.svd(mat, full_matrices=False)
+    k = min(ri, U.shape[1])
+    emb = torch.zeros(E, ri, dtype=torch.float32, device=pack.struct_e.device)
+    emb[:, :k] = (U[:, :k] * S[:k].unsqueeze(0)).to(emb.device)
+    emb = torch.nn.functional.normalize(emb, dim=-1)
+    pack.struct_e.data.copy_(emb)
+    return emb
 
 
 def ridge_solve(X: torch.Tensor, Y: torch.Tensor, lam: float) -> torch.Tensor:
@@ -188,26 +235,30 @@ def _topk_overlap(d: Tensor, probs: Tensor, k: int) -> float:
     return float((a.unsqueeze(-1) == b.unsqueeze(-2)).any(-1).sum(-1).float().mean() / k)
 
 
-def _logit_targets(Yp: Tensor, top_k: int) -> tuple[Tensor, Tensor]:
+def _decision_targets(
+    Yp: Tensor, top_k: int, *, positive_unmarked: bool = False
+) -> tuple[Tensor, Tensor]:
     """Decision targets from cached stock probabilities ``Yp [N, E]``.
 
-    The closed form fits each expert's *probability* as a linear readout of
-    ``X`` (centering removes the per-row DC term). Centered ``log(Yp)`` was
-    fit first, but the log's tail — hundreds of near-zero experts swinging
-    over many nats — dominates the squared loss, and the fitted ranking then
-    agrees with the stock top-8 on only ~0.5 of its experts even where the
-    residual reads 0.15. Probability scale puts the loss mass where the
-    decision is: on the marked experts (real Qwen pairs, heldout top-8
-    overlap 0.72 vs 0.57). The vote softmax and the standardized gate are
-    invariant to the remaining per-row scale/offset, so logit scale buys
-    nothing the ranking needs. The negative target is the same tensor with
-    the stock top-``k`` slots zeroed: ``a_neg`` is fit to the *unmarked*
-    experts only, and the zero band is what ``beta_neg`` discounts.
+    When ``positive_unmarked=False`` (V4 default), ``a_neg`` fits the centered
+    probability with top-``k`` slots zeroed. When ``positive_unmarked=True``
+    (V5 nonlinear Spencer-Brown form), ``a_neg`` fits the *positive* centered
+    unmarked complement ``(1 - Yp)`` with top-``k`` slots zeroed, so unmarked
+    experts drive positive ``softplus(u)`` exclusion instead of shrinking the
+    marked/unmarked gap.
     """
     Yt_pos = Yp - Yp.mean(dim=-1, keepdim=True)
     sel = torch.zeros_like(Yp, dtype=torch.bool)
     sel.scatter_(-1, Yp.topk(min(top_k, Yp.shape[-1]), dim=-1).indices, True)
+    if positive_unmarked:
+        unm = (1.0 - Yp).masked_fill(sel, 0.0)
+        Yt_neg = unm - unm.mean(dim=-1, keepdim=True)
+        return Yt_pos, Yt_neg
     return Yt_pos, Yt_pos.masked_fill(sel, 0.0)
+
+
+# Backward-compatible alias for older callers/tests.
+_logit_targets = _decision_targets
 
 
 def _calibrate_tunings(
@@ -363,35 +414,16 @@ def calibrate(
     out_dir: str,
     senate_refine_steps: int = 0,
     competence_alpha: float | None = None,
+    *,
+    val_fraction: float = 0.0,
 ) -> dict:
     """Fit both poles of every layer in closed form and report the residuals.
 
-    Per layer the marked probabilities are turned into centered probability
-    targets (:func:`_logit_targets`), then ``A = ridge_solve(X, Yt_pos, lam)`` and
-    ``pack.a_pos.data = Aᵀ`` (likewise ``a_neg`` against the top-``k``-masked
-    target); the poles are the solution of a least-squares problem, so this
-    replaces the init outright rather than nudging it. Optionally polishes the
-    result with up to ``senate_refine_steps`` Adam steps on decision
-    cross-entropy plus
-    ``router.senate_loss()`` to align the whole clarity field with the stock
-    routing — the count is clamped into ``0..200`` rather than rejected;
-    :func:`_senate_refine` refreshes each layer's rep before every step, which
-    is what makes a second step possible at all. The router's prior mode is
-    restored. Residuals are relative: ``‖X A − Yt‖ / ‖Yt‖``.
-
-    Afterwards the gate/vote scalars are read off the fitted router
-    (:func:`_calibrate_tunings`) and written to ``out_dir/calibration_tunings.json``
-    for the bench arms to apply.
-
-    Returns (and stashes on ``router._calibration_report``, which
-    :func:`save_observers` later persists) the report
-    ``{"layers": {L: {"n_tokens", "lam", "residual_pos", "residual_neg"}},
-    "total_tokens", "wall_seconds", "competence_alpha",
-    "senate_refine": {"steps_requested", "steps_run", "loss_start", "loss_end"},
-    "tunings": {...}}``, with each layer also carrying ``decision_overlap``
-    — the top-``k`` overlap between the final clarity ranking and the stock
-    top-``k`` — under a top-level ``decision_overlap`` mean. This is the
-    number the ladder lives or dies by; residuals alone hid the failure mode.
+    When ``val_fraction > 0`` (e.g. ``0.1``), fits ridge on the leading
+    ``1 - val_fraction`` prefix and reports held-out ``val_decision_overlap``
+    on the trailing validation slice in addition to in-sample
+    ``decision_overlap``. In V5 compact/autopoietic mode, initializes
+    ``struct_e`` via truncated SVD of the fitted marked poles.
     """
     requested = int(senate_refine_steps)
     steps = max(0, min(requested, _MAX_SENATE_REFINE_STEPS))
@@ -408,34 +440,55 @@ def calibrate(
         ),
     }
     tiny = torch.finfo(torch.float32).tiny
+    pos_unmarked = bool(router.cfg.nonlinear_distinction)
+    val_slices: dict[int, tuple[Tensor, Tensor]] = {}
     for L, (X, Yp, _) in sorted(pairs.items()):
         X = X.to(torch.float32)
         Yp = Yp.to(torch.float32)
-        Yt_pos, Yt_neg = _logit_targets(Yp, router.cfg.top_k)
-        A_pos = ridge_solve(X, Yt_pos, lam)
-        A_neg = ridge_solve(X, Yt_neg, lam)
+        n_tot = int(X.shape[0])
+        n_val = int(n_tot * val_fraction) if val_fraction > 0.0 else 0
+        if 0 < n_val < n_tot:
+            X_fit, Yp_fit = X[:-n_val], Yp[:-n_val]
+            val_slices[L] = (X[-n_val:], Yp[-n_val:])
+        else:
+            X_fit, Yp_fit = X, Yp
+        Yt_pos, Yt_neg = _decision_targets(
+            Yp_fit, router.cfg.top_k, positive_unmarked=pos_unmarked
+        )
+        A_pos = ridge_solve(X_fit, Yt_pos, lam)
+        A_neg = ridge_solve(X_fit, Yt_neg, lam)
         pack = router.packs[L]
         pack.a_pos.data = A_pos.T.contiguous()
         pack.a_neg.data = A_neg.T.contiguous()
+        if router.cfg.compact_observers or router.cfg.eigen_deliberation_steps > 0:
+            init_struct_from_svd(pack)
         report["layers"][L] = {
-            "n_tokens": int(X.shape[0]),
+            "n_tokens": n_tot,
             "lam": float(lam),
-            "residual_pos": float((X @ A_pos - Yt_pos).norm() / Yt_pos.norm().clamp_min(tiny)),
-            "residual_neg": float((X @ A_neg - Yt_neg).norm() / Yt_neg.norm().clamp_min(tiny)),
+            "residual_pos": float((X_fit @ A_pos - Yt_pos).norm() / Yt_pos.norm().clamp_min(tiny)),
+            "residual_neg": float((X_fit @ A_neg - Yt_neg).norm() / Yt_neg.norm().clamp_min(tiny)),
         }
-        report["total_tokens"] += int(X.shape[0])
+        report["total_tokens"] += n_tot
 
     if steps:
         report["senate_refine"].update(_senate_refine(router, pairs, steps))
 
     with torch.no_grad():                       # decision-level fidelity
         overlaps = {}
+        val_overlaps = {}
         for L, (X, Yp, _) in sorted(pairs.items()):
             d = router.packs[L].clarity(X.to(torch.float32).unsqueeze(0))[0]
             overlaps[L] = _topk_overlap(d, Yp.to(torch.float32), router.cfg.top_k)
             report["layers"][L]["decision_overlap"] = overlaps[L]
+            if L in val_slices:
+                Xv, Yv = val_slices[L]
+                dv = router.packs[L].clarity(Xv.unsqueeze(0))[0]
+                val_overlaps[L] = _topk_overlap(dv, Yv, router.cfg.top_k)
+                report["layers"][L]["val_decision_overlap"] = val_overlaps[L]
         report["decision_overlap"] = (
             sum(overlaps.values()) / len(overlaps) if overlaps else 0.0)
+        if val_overlaps:
+            report["val_decision_overlap"] = sum(val_overlaps.values()) / len(val_overlaps)
 
     report["tunings"] = _calibrate_tunings(router, pairs)
     out = Path(out_dir)
@@ -448,34 +501,15 @@ def calibrate(
 
 
 def save_observers(router: LuhmannRouter, out_dir: str) -> None:
-    """Persist every calibrated observer pack under ``out_dir``.
-
-    ``observers.safetensors`` holds each layer under a ``L{layer}.`` prefix:
-    ``a_pos``, ``a_neg``, ``struct_e``, ``W_q.weight``, ``W_id.weight``, ``m``
-    and ``rel_mem_base`` — ``W_id`` is trainable since the clarity fix (it
-    embeds ``struct_e`` into observer space) and ``rel_mem_base`` is the base
-    alliance prior the pack was built with: calibration fits the poles and never
-    writes that buffer, and it is what ``reset_session`` restores, so it has to
-    survive the round trip for a replay to start from the same prior. Live
-    session memory ``rel_mem`` deliberately does not. ``struct_e.pt`` stacks the per-layer signatures into one
-    ``[num_hidden_layers, num_experts, rank_identity]`` tensor for consumers
-    that want all experts' identity structure in a single load. If the router
-    was calibrated, its stashed report is also written to
-    ``calibration_report.json``.
-    """
+    """Persist every calibrated observer pack under ``out_dir``."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     tensors: dict[str, torch.Tensor] = {}
     stacked = []
     for L, pack in enumerate(router.packs):
         pfx = f"L{L}."
-        tensors[pfx + "a_pos"] = pack.a_pos.detach().to(torch.float32).cpu().contiguous()
-        tensors[pfx + "a_neg"] = pack.a_neg.detach().to(torch.float32).cpu().contiguous()
-        tensors[pfx + "struct_e"] = pack.struct_e.detach().to(torch.float32).cpu().contiguous()
-        tensors[pfx + "W_q.weight"] = pack.W_q.weight.detach().to(torch.float32).cpu().contiguous()
-        tensors[pfx + "W_id.weight"] = pack.W_id.weight.detach().to(torch.float32).cpu().contiguous()
-        tensors[pfx + "m"] = pack.m.detach().to(torch.float32).cpu().contiguous()
-        tensors[pfx + "rel_mem_base"] = pack.rel_mem_base.detach().to(torch.float32).cpu().contiguous()
+        for name in _pack_tensors_for(pack):
+            tensors[pfx + name] = _pack_tensor(pack, name).detach().to(torch.float32).cpu().contiguous()
         stacked.append(pack.struct_e.detach().to(torch.float32).cpu().contiguous())
     save_file(tensors, out / "observers.safetensors")
     torch.save(torch.stack(stacked), out / "struct_e.pt")
@@ -485,22 +519,7 @@ def save_observers(router: LuhmannRouter, out_dir: str) -> None:
 
 
 def load_observers(path: str | Path, router: LuhmannRouter) -> int:
-    """Restore every observer pack from a :func:`save_observers` file, in place.
-
-    ``path`` is the ``observers.safetensors`` file itself, or the directory that
-    holds it. Every key of :data:`_PACK_TENSORS` must be present for every layer
-    of ``router.cfg``: a missing key means the file was written for a different
-    model or by an older writer, and a half-calibrated pack would route real
-    tokens through an uncalibrated observer, so the loader refuses with
-    :class:`KeyError` naming the keys. Shapes are checked the same way
-    (:class:`ValueError`) before anything is copied.
-
-    ``rel_mem_base`` lands in both buffers: live session memory is deliberately
-    not saved, and a freshly loaded router has no session yet — which is exactly
-    what :meth:`LuhmannRouter.reset_session` restores. ``ema_win`` and the rest
-    of the slow timescale are left as they are. Returns the number of layers
-    loaded.
-    """
+    """Restore every observer pack from a :func:`save_observers` file, in place."""
     file = Path(path)
     if file.is_dir():
         file = file / "observers.safetensors"
@@ -515,7 +534,8 @@ def load_observers(path: str | Path, router: LuhmannRouter) -> int:
             "the observers were calibrated for a deeper model"
         )
 
-    expected = [f"L{L}.{name}" for L in range(n_router) for name in _PACK_TENSORS]
+    pack_keys = [_pack_tensors_for(pack) for pack in router.packs]
+    expected = [f"L{L}.{name}" for L, names in enumerate(pack_keys) for name in names]
     missing = [key for key in expected if key not in tensors]
     if missing:
         raise KeyError(
@@ -524,8 +544,8 @@ def load_observers(path: str | Path, router: LuhmannRouter) -> int:
             + (f" (+{len(missing) - 4} more)" if len(missing) > 4 else "")
         )
 
-    for L, pack in enumerate(router.packs):            # validate all, then write
-        for name in _PACK_TENSORS:
+    for L, (pack, names) in enumerate(zip(router.packs, pack_keys)):
+        for name in names:
             target = _pack_tensor(pack, name)
             value = tensors[f"L{L}.{name}"]
             if tuple(value.shape) != tuple(target.shape):
@@ -535,8 +555,8 @@ def load_observers(path: str | Path, router: LuhmannRouter) -> int:
                 )
 
     with torch.no_grad():
-        for L, pack in enumerate(router.packs):
-            for name in _PACK_TENSORS:
+        for L, (pack, names) in enumerate(zip(router.packs, pack_keys)):
+            for name in names:
                 _pack_tensor(pack, name).copy_(tensors[f"L{L}.{name}"])
             pack.rel_mem.copy_(pack.rel_mem_base)      # fresh session == calibrated base
     return router.cfg.num_hidden_layers

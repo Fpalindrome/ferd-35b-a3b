@@ -256,7 +256,8 @@ class RealChatSession:
                                  seed=args.ple_host_table == "auto")
         self._anchor_left = set(args.anchor_layer)
         self._x = None
-        self._irr: dict[int, float | None] = {}
+        self._irr: dict[int, object] = {}
+        self._fast_states: dict[int, object] = {}
         self._hooks = []
         self._gen_error: Exception | None = None
         if router is not None:
@@ -290,16 +291,30 @@ class RealChatSession:
         def hook(_mod, _inputs, output):
             logits = output[0] if isinstance(output, tuple) else output
             probs = torch.softmax(logits.detach().float(), dim=-1).cpu()
+            probs = probs.view(self._x.shape[0], self._x.shape[1],
+                               self.cfg.num_experts)
             route = self.router.forward_layer(
                 i, self._x, stock_probs=probs, irritation_in=self._irr.get(i - 1),
+                fast_state=self._fast_states.get(i),
             )
+            if route.fast_state is not None:
+                self._fast_states[i] = route.fast_state
             routed = ~route.skipped
-            self._irr[i] = (
-                float(route.irritation[routed].mean()) if bool(routed.any()) else None
-            )
+            if not bool(routed.any()):
+                self._irr[i] = None
+            elif self.cfg.per_token_irritation:
+                self._irr[i] = route.irritation.detach() * routed.to(route.irritation.dtype)
+            else:
+                self._irr[i] = float(route.irritation[routed].detach().mean())
             if i in self._anchor_left:
                 self._anchor_left.discard(i)
                 self._anchor(i, int(probs[0, -1].argmax()))
+            if not self.cfg.stock_router:
+                return (
+                    logits,
+                    route.weights.to(device=logits.device, dtype=logits.dtype),
+                    route.expert_idx.to(device=logits.device),
+                )
         return hook
 
     def _anchor(self, layer: int, expert: int) -> None:
@@ -309,15 +324,22 @@ class RealChatSession:
 
         mlp = getattr(self.layers[layer], "mlp", None)
         experts = getattr(mlp, "experts", None) if mlp is not None else None
-        try:
-            proj = experts[expert]
-            parts = [proj.gate_proj.weight, proj.up_proj.weight, proj.down_proj.weight]
-        except (TypeError, AttributeError, IndexError):
-            raise ChatSetupError(
-                f"cannot read expert weights of layer {layer} "
-                f"(.mlp.experts[{expert}].gate/up/down_proj); --anchor-layer unsupported "
-                "for this checkpoint."
-            ) from None
+        if (
+            experts is not None
+            and hasattr(experts, "gate_up_proj")
+            and hasattr(experts, "down_proj")
+        ):
+            parts = [experts.gate_up_proj.data[expert], experts.down_proj.data[expert]]
+        else:
+            try:
+                proj = experts[expert]
+                parts = [proj.gate_proj.weight, proj.up_proj.weight, proj.down_proj.weight]
+            except (TypeError, AttributeError, IndexError):
+                raise ChatSetupError(
+                    f"cannot read expert weights of layer {layer} "
+                    f"(.mlp.experts[{expert}].gate/up/down_proj); --anchor-layer unsupported "
+                    "for this checkpoint."
+                ) from None
         flat = torch.cat([p.data.reshape(-1) for p in parts])
         if flat.numel() != expert_elems(self.cfg):
             raise ChatSetupError(
@@ -386,7 +408,8 @@ class RealChatSession:
 
     def new_session(self) -> None:
         if self.router is not None:
-            self.router.reset_session()
+            self.router.reset_session(reset_ema=True)
+        self._fast_states.clear()
         self.conv.clear()
         self.stats.start()
 
@@ -437,6 +460,13 @@ def _apply_observers(router: LuhmannRouter, args: argparse.Namespace) -> str:
         layers = load_observers(path, router)
     except (KeyError, ValueError, OSError) as err:
         raise ChatSetupError(f"cannot load observers from {path}: {err}") from err
+    tunings_file = (path if path.is_dir() else path.parent) / "calibration_tunings.json"
+    if tunings_file.is_file():
+        tun = json.loads(tunings_file.read_text(encoding="utf-8"))
+        if "vote_temperature" in tun:
+            router.cfg.vote_temperature = float(tun["vote_temperature"])
+        if router.cfg.resonance_threshold > 0 and "tau_silence" in tun:
+            router.cfg.resonance_threshold = float(tun["tau_silence"])
     return f"calibrated: {path} ({layers} layers)"
 
 

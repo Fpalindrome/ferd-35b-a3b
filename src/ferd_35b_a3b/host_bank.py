@@ -2,7 +2,7 @@
 
 Only ~3B of the 35B parameters are active per token, so the whole model does not
 have to live in VRAM at once. This module splits expert weights across three
-tiers sized for a single consumer card (8 GB RX 9070 / 24 GB RTX 3090):
+tiers sized for a single consumer card (16 GB RX 9070 / 24 GB RTX 3090):
 
 * **Permanent bf16 layer competence anchors** — one anchor expert per MoE layer,
   pinned in the hot cache, never evicted, and read with *zero* quantization
@@ -416,13 +416,18 @@ class ExpertBank:
         resident = self._cache.get(key)
         if resident is not None:
             return resident
+        staged = self._pop_prefetch(key)
+        if staged is not None:
+            tier = self._tier(layer)
+            if int(expert) not in tier._slots:
+                tier.store(expert, staged)
+            self._cache.put(key, staged)
+            return staged
         tier = self._tier(layer)
         try:
             weight = tier.load(expert)
         except KeyError:
-            source = self._pop_prefetch(key)
-            if source is None:
-                source = weight_fn()
+            source = weight_fn()
             tier.store(expert, source)
             weight = tier.load(expert)
         weight = self._to_device(weight)
