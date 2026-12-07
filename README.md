@@ -10,7 +10,8 @@ It fits one RTX 3090 (24 GB) with 64 GB DDR5 by streaming the checkpoint's
 38.1 GiB n-gram PLE table from its safetensors shards per forward instead of
 materializing it. The committee routes with excellent diversity and stance
 separation; its perplexity gate **fails**, and this README reports exactly
-why — plus the co-adaptation experiment (D2) that answers the failure.
+why — plus the co-adaptation experiment (D2) now testing whether experts
+can learn to serve the committee's votes.
 
 ## The puzzle
 
@@ -80,14 +81,18 @@ entropy) and its stances are near-orthogonal (cos 0.016) — the *qualitative*
 claims of the design hold — but ~2.5 of 8 elected experts are wrong per
 token versus stock, and perplexity is unforgiving.
 
-**D2 co-adaptation** (in progress as of 2026-12-07): committee40 routing
-frozen, rank-4/α-8 LoRA on `gate/up/down_proj` of all 40 layers
-(230.7 M params) plus poles-only observer tuning, 150 steps × 8 × 512
-tokens of calibration text. Smoke (3 steps): peak 19,925 MiB — inside the
-24 GB card with 1.5 GiB headroom; loss already 5.79 → 5.53 nats in 3
-steps. The 150-step run reached loss ≈ 2.62 nats (on-stream ppl ≈ 14,
-vs 328 before adaptation) at step 140 of 150; ladder numbers for the
-co-adapted checkpoint land here when the run completes.
+**D2 co-adaptation** (in progress as of 2026-12-07, **no held-out result
+yet**): committee40 routing frozen, rank-4/α-8 LoRA on
+`gate/up/down_proj` of all 40 layers (230.7 M params) plus poles-only
+observer tuning, 150 steps × 8 × 512 tokens of calibration text. The run
+is at step 140/150 with **training-corpus (in-sample)** stream loss
+≈ 2.62 nats — on-stream ppl ≈ 14, against 328 before adaptation. These
+in-sample numbers say the optimization works, not that the gate will
+pass: the 150 steps see the calibration text ~2.7 times, so held-out ppl
+is expected to land somewhere above 14, plausibly 15–30, against a gate
+of 9.09 — a coin flip, honestly stated. Memory is a measured fact,
+though: 3-step smoke peak 19,925 MiB, 1.5 GiB headroom on the 24 GB
+card.
 
 | Run | ppl (held-out) | h_mean | stance_cos | verdict |
 |---|---:|---:|---:|---|
