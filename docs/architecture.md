@@ -2,7 +2,8 @@
 
 `ferd-35b-a3b` replaces the learned top-k gate of `Qwen/Qwen4-35b-A3B`
 (40 MoE layers × 256 experts, top-8, hidden 2048, moe_intermediate 512)
-with a **V4 Luhmannian committee router (HGL-PPV)**: frozen-trunk
+with **Second-Order Committee Routing** — a V4 Luhmannian committee router:
+frozen-trunk
 observational observers per layer elect experts through a two-stage
 attention/electorality pipeline, calibrated offline against stock routing,
 optionally co-adapted to its own routing with rank-4 LoRA. Everything runs

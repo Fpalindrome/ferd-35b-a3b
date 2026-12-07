@@ -2,8 +2,9 @@
 
 This repository replaces the learned top-8 gate of every MoE layer in
 [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (40 layers ×
-256 experts, 3 B active of 35 B, bf16, ≈106 GB of weights) with a **V4
-Luhmannian committee router (HGL-PPV)**: per-layer observational observers —
+256 experts, 3 B active of 35 B, bf16, ≈106 GB of weights) with **Second-Order
+Committee Routing** — a V4 Luhmannian committee router: per-layer
+observational observers —
 160 MiB of learned poles plus alliance memory, trunk frozen — that elect the
 experts a token should see through two-stage attention between observations.
 It fits one RTX 3090 (24 GB) with 64 GB DDR5 by streaming the checkpoint's
