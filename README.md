@@ -81,23 +81,40 @@ entropy) and its stances are near-orthogonal (cos 0.016) — the *qualitative*
 claims of the design hold — but ~2.5 of 8 elected experts are wrong per
 token versus stock, and perplexity is unforgiving.
 
-**D2 co-adaptation** (in progress as of 2026-12-07, **no held-out result
-yet**): committee40 routing frozen, rank-4/α-8 LoRA on
-`gate/up/down_proj` of all 40 layers (230.7 M params) plus poles-only
-observer tuning, 150 steps × 8 × 512 tokens of calibration text. The run
-is at step 140/150 with **training-corpus (in-sample)** stream loss
-≈ 2.62 nats — on-stream ppl ≈ 14, against 328 before adaptation. These
-in-sample numbers say the optimization works, not that the gate will
-pass: the 150 steps see the calibration text ~2.7 times, so held-out ppl
-is expected to land somewhere above 14, plausibly 15–30, against a gate
-of 9.09 — a coin flip, honestly stated. Memory is a measured fact,
-though: 3-step smoke peak 19,925 MiB, 1.5 GiB headroom on the 24 GB
-card.
+**D2 co-adaptation** (complete): committee40 routing frozen, rank-4/α-8
+LoRA on `gate/up/down_proj` of all 40 layers (230.7 M params) plus
+poles-only observer tuning, 150 steps × 8 × 512 tokens of *The Time
+Machine* (~2.7 epochs); in-sample stream loss 5.79 → ~2.9 nats mean
+(min 2.62). The original gate window — the first 2044 tokens of that
+same corpus — is *inside* the LoRA's training set, so scoring there is
+meaningless for the adapted arms (it reads 8.35 vs stock's 8.415; a
+memorization artifact). The ladder was therefore re-anchored to unseen
+text: the opening 2044 tokens of Frankenstein. Caveat, stated up front:
+a public-domain classic is in the base model's pretraining (stock scores
+1.478 there), so the 1.08× ratio gate is strict; the honest signal is
+the gap between arms on identical text.
 
-| Run | ppl (held-out) | h_mean | stance_cos | verdict |
+| Held-out arm (same window, seeded) | ppl | h_mean | stance_cos | ppl gate (≤ 1.08×stock = 1.60) |
 |---|---:|---:|---:|---|
-| `committee40 + coadapt150` | *ladder pending* | | | |
-| `silent_gate + coadapt150` | *ladder pending* | | | |
+| `stock_top8` | **1.478** | — | — | reference |
+| `committee40` | 85.54 | 0.966 ✓ | 0.0177 ✓ | **FAIL** |
+| `committee40 + coadapt` (step100) | 6.63 | 0.923 ✓ | 0.0118 ✓ | **FAIL** |
+| `committee40 + coadapt` (step150) | **5.01** | 0.926 ✓ | 0.0118 ✓ | **FAIL** |
+| `silent_gate + coadapt` (step150) | 5.59 | 0.919 ✓ | 0.0101 ✓ | **FAIL** |
+
+Read it honestly, both ways. What D2 *did* show: rank-4 LoRA recovers
+~2.9 of the ~4.1 excess nats on text it never saw (85.5 → 5.01),
+step150 beats step100 (no overfitting at this budget), and the routing
+gates survive adaptation (h_mean ≥ 0.92, stance cos ≤ 0.018). What it
+did not do: pass the quality gate — the adapted committee still trails
+stock by ~3.5 nats/token on this anchor. Known confound, to fix before
+any further claim: training ran the router in **train** mode, where
+`observe_update`/`update_ema_win` fire mid-forward, while the ladder
+scores `router.eval()` with those updates off — LoRA co-adapted to a
+different routing-state regime than it is deployed in (in-sample train
+loss 2.96 vs in-sample ladder 8.35 is that mismatch). Also: in
+co-adapted runs the JSON's `stock_ppl` is stock *routing* with the LoRA
+attached, not the gate reference.
 
 172 CPU tests pass (`make test`), no network, no CUDA.
 

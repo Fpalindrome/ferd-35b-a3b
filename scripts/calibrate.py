@@ -131,7 +131,8 @@ def _stream_ngram_table(model_id: str) -> None:
 
     patch_ngram_streaming(Qwen4MoeTextNGramEmbedding, index, weight_dir)
     n = sum(1 for k in index["weight_map"] if ".ngram_embedding.shard_" in k)
-    print(f"ple: ngram table streamed from {n} shards ({weight_dir})")
+    print(f"ple: ngram table streamed from {n} shards ({weight_dir})",
+          file=sys.stderr)
 
 
 def _load_model(args: argparse.Namespace):

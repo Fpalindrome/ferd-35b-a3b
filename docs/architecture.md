@@ -97,6 +97,35 @@ Measured memory path on the 3090:
   `PYTORCH_CUDA_ALLOC_CONF=garbage_collection_threshold:0.6`.
 - steady state: peak 19,925 MiB, ~8.6–9.3 min/step, ~23 h for 150 steps.
 
+### Evaluation protocol after co-adaptation
+
+The calibration corpus (*The Time Machine*) is the LoRA training set, so
+the original ladder window (its first 2044 tokens) is in-sample for any
+adapted arm — the 8.35 it produces is memorization, not quality. Holdout
+ladders therefore score the opening 2044 tokens of a second corpus
+(*Frankenstein*, `data/holdout_corpus.txt`); results live in
+`results/holdout/*.json`. Caveats recorded with the numbers:
+
+- The holdout anchor is in the *base model's* pretraining (stock ppl
+  1.478), making the 1.08× ratio gate strict; arm-vs-arm gaps on the
+  same window are the interpretable signal.
+- `stock_ppl` in a `--coadapt` run is stock routing **with the LoRA
+  attached** (the patched MLP forward is active during the observe
+  pass), not the gate reference.
+- Train/eval regime mismatch: `train_coadapt.py` keeps the module graph
+  in `model.train()` for activation checkpointing, and
+  `LuhmannRouter` fires `observe_update`/`update_ema_win` only while
+  `self.training` is true — so training co-adapted to evolving router
+  state, while the ladder scores `router.eval()` with updates off
+  (measured symptom: in-sample train loss 2.96 vs in-sample ladder
+  8.35). Any future co-adaptation must pick one regime (router eval
+  during training, or updates enabled at eval) before the ppl numbers
+  mean deployment behavior.
+
+Measured (holdout): committee40 85.54 → +LoRA step100 6.63 → step150
+**5.01**; silent_gate + step150 5.59; stock 1.478. Routing gates hold
+after adaptation (h_mean ≥ 0.92, stance_cos ≤ 0.018).
+
 ## Public API
 
 ```python
