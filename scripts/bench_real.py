@@ -352,9 +352,9 @@ def main(argv: list[str] | None = None) -> int:
     if tunings is not None:
         apply_tunings(cfg, arm, tunings)
     # Auto-detect compact V5 observer files (no W_q.weight) so arms like
-    # luhmann_v5_blindspot can score compact V5 observer/coadapt checkpoints
-    # seamlessly alongside V4 checkpoints.
-    if arm != "stock_top8" and not cfg.compact_observers:
+    # stock_top8 and luhmann_v5_blindspot can score compact V5 observer/coadapt
+    # checkpoints seamlessly alongside V4 checkpoints.
+    if not cfg.compact_observers:
         from safetensors import safe_open
         obs_file = Path(args.observers)
         if obs_file.is_dir():

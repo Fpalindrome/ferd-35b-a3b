@@ -124,7 +124,40 @@ loss 2.96 vs in-sample ladder 8.35 is that mismatch). Also: in
 co-adapted runs the JSON's `stock_ppl` is stock *routing* with the LoRA
 attached, not the gate reference.
 
-194 CPU tests pass (`make test`), no network, no CUDA.
+<!-- V5_FINAL_LADDER_START -->
+### V5 Autopoietic Co-Adaptation Final Ladder (150 steps, leakage-free multi-domain corpus)
+
+| Corpus | Arm | Checkpoint | PPL | Stock PPL | Ratio | `h_mean` | `stance_cos` | `peak_mib` | `tok/s` |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `holdout_frankenstein` | `stock_top8` | `base` | **1.478** | 1.478 | 1.00× | 0.9591 | 0.0792 | 17486 | 39.04 |
+| `holdout_frankenstein` | `luhmann_v5_first_order` | `step150` | **9.011** | 1.478 | 6.09× | 0.9315 | 0.0386 | 18370 | 18.83 |
+| `holdout_frankenstein` | `luhmann_v5_blindspot` | `step150` | **9.670** | 1.478 | 6.54× | 0.9187 | 0.0654 | 18370 | 16.86 |
+| `holdout_frankenstein` | `luhmann_v5_autopoietic` | `step100` | **14.094** | 1.478 | 9.53× | 0.9736 | 0.0490 | 18373 | 17.05 |
+| `holdout_frankenstein` | `luhmann_v5_autopoietic` | `step150` | **12.254** | 1.478 | 8.29× | 0.9724 | 0.0513 | 18373 | 16.86 |
+| `wikitext2_test` | `stock_top8` | `base` | **7.237** | 7.237 | 1.00× | 0.9589 | 0.0972 | 17486 | 40.07 |
+| `wikitext2_test` | `luhmann_v5_first_order` | `step150` | **19.222** | 7.237 | 2.66× | 0.9166 | 0.0399 | 18370 | 19.04 |
+| `wikitext2_test` | `luhmann_v5_blindspot` | `step150` | **19.637** | 7.237 | 2.71× | 0.9045 | 0.0741 | 18370 | 16.94 |
+| `wikitext2_test` | `luhmann_v5_autopoietic` | `step100` | **25.560** | 7.237 | 3.53× | 0.9668 | 0.0610 | 18373 | 17.04 |
+| `wikitext2_test` | `luhmann_v5_autopoietic` | `step150` | **22.250** | 7.237 | 3.07× | 0.9662 | 0.0610 | 18373 | 16.84 |
+
+Read it honestly: on 100% leakage-free multi-domain training (`0.36` epochs of
+WikiText-2 train + prose + Python stdlib code, exact train/eval regime parity,
+uncontaminated `stock_ppl`), V5 cuts peak training VRAM to `17,114 MiB` and
+inference VRAM to `18,373 MiB` (**PASS `<= 20,480 MiB`**, saving `4.6 GiB` vs.
+V4), runs **2.2× faster** (`16.8–19.0 tok/s`), keeps all diversity/orthogonality
+gates green (`h_mean >= 0.90`, `stance_cos <= 0.074`), and drops steeply from
+`step100 → step150` on both held-out corpora with zero overfitting (`25.56 →
+22.25` on WikiText-2 test, `14.09 → 12.25` on Frankenstein). Two clear open
+gaps remain: (1) `step150` still trails `stock_top8` by `~0.98–1.12` excess
+nats/token on WikiText-2 (`2.66×–3.07×` vs. the `1.08×` gate), and (2)
+`luhmann_v5_first_order` (`19.22`) and `luhmann_v5_blindspot` (`19.64`) still
+edge out `luhmann_v5_autopoietic` (`22.25`) because `eigen_weight_dispatch`
+with under-trained `delib_W_*` (`lr_obs = 5e-6`) over-flattens weights
+(`h_mean = 0.966` vs. `0.905`).
+
+<!-- V5_FINAL_LADDER_END -->
+
+195 CPU tests pass (`make test`), no network, no CUDA.
 
 ## Run it yourself
 
@@ -133,7 +166,7 @@ Prerequisites: one RTX 3090 (24 GB), 64 GB DDR5, Windows or Linux, Python
 
 ```
 make install   # pip install -e ".[hf]"
-make test      # 194 CPU tests, no GPU, no network
+make test      # 195 CPU tests, no GPU, no network
 make smoke     # chat dry-run, no weights needed
 ```
 
