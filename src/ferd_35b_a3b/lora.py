@@ -156,11 +156,90 @@ def _pack_obs_keys(pack) -> tuple[str, ...]:
     return tuple(keys)
 
 
-def save_coadapt(path, lora: ExpertLoRA, router, step: int) -> None:
-    """Write LoRA + observer tensors + metadata to one safetensors file."""
+class SharedExpertLoRA(nn.Module):
+    """Lightweight rank-``r`` LoRA on every layer's ``mlp.shared_expert``.
+
+    In Luhmannian terms, ``shared_expert`` is the layer's unmarked structural
+    background. At Qwen4 dims (``L=40, H=2048, I_s=512, rank=4``) this adds
+    only ``1.23 M`` parameters (``4.69 MiB`` fp32) while letting the shared
+    background co-adapt alongside the routed committee.
+    """
+
+    def __init__(self, cfg, rank: int = 4, alpha: float = 8.0) -> None:
+        super().__init__()
+        if rank <= 0 or alpha <= 0:
+            raise ValueError("rank and alpha must be positive")
+        L = cfg.num_hidden_layers
+        H = cfg.hidden_size
+        Is = cfg.shared_expert_intermediate_size
+        self.rank = rank
+        self.alpha = float(alpha)
+        self.scale = alpha / rank
+        self.A_g = nn.Parameter(torch.empty(L, rank, H))
+        self.B_g = nn.Parameter(torch.zeros(L, Is, rank))
+        self.A_u = nn.Parameter(torch.empty(L, rank, H))
+        self.B_u = nn.Parameter(torch.zeros(L, Is, rank))
+        self.A_d = nn.Parameter(torch.empty(L, rank, Is))
+        self.B_d = nn.Parameter(torch.zeros(L, H, rank))
+        for A in (self.A_g, self.A_u, self.A_d):
+            nn.init.kaiming_uniform_(A.view(-1, A.shape[-1]), a=math.sqrt(5))
+
+    def attach(self, layers) -> list:
+        """Patch each ``layer.mlp.shared_expert`` forward (or ``_old_forward``)."""
+        handles = []
+        for li, layer in enumerate(layers):
+            se = getattr(getattr(layer, "mlp", None), "shared_expert", None)
+            if se is None or not all(
+                hasattr(se, attr) for attr in ("gate_proj", "up_proj", "down_proj")
+            ):
+                raise ValueError(
+                    f"decoder layer {li} exposes no .mlp.shared_expert "
+                    "gate_proj/up_proj/down_proj; cannot attach SharedExpertLoRA"
+                )
+            attr = "_old_forward" if hasattr(se, "_old_forward") else "forward"
+            handles.append((se, attr, getattr(se, attr)))
+            setattr(se, attr, _patched_shared_forward(self, se, li))
+        return handles
+
+    @staticmethod
+    def detach(handles: list) -> None:
+        """Restore every patched ``mlp.shared_expert`` forward saved by :meth:`attach`."""
+        for se, attr, original in handles:
+            setattr(se, attr, original)
+
+
+def _patched_shared_forward(slora: SharedExpertLoRA, se: nn.Module, li: int):
+    def forward(x: torch.Tensor) -> torch.Tensor:
+        scale = slora.scale
+        ag = slora.A_g[li].to(x)
+        bg = slora.B_g[li].to(x)
+        au = slora.A_u[li].to(x)
+        bu = slora.B_u[li].to(x)
+        ad = slora.A_d[li].to(x)
+        bd = slora.B_d[li].to(x)
+        g = se.gate_proj(x) + scale * ((x @ ag.T) @ bg.T)
+        u = se.up_proj(x) + scale * ((x @ au.T) @ bu.T)
+        ch = se.act_fn(g) * u
+        return se.down_proj(ch) + scale * ((ch @ ad.T) @ bd.T)
+
+    return forward
+
+
+def save_coadapt(
+    path,
+    lora: ExpertLoRA,
+    router,
+    step: int,
+    *,
+    shared_lora: SharedExpertLoRA | None = None,
+) -> None:
+    """Write LoRA (+ optional SharedExpertLoRA) + observer tensors to one safetensors file."""
     tensors: dict[str, torch.Tensor] = {}
     for k, v in lora.state_dict().items():
         tensors[f"lora.{k}"] = v.detach().to(torch.float32).cpu().contiguous()
+    if shared_lora is not None:
+        for k, v in shared_lora.state_dict().items():
+            tensors[f"shared.{k}"] = v.detach().to(torch.float32).cpu().contiguous()
     for L, pack in enumerate(router.packs):
         for k in _pack_obs_keys(pack):
             target = pack
@@ -170,12 +249,22 @@ def save_coadapt(path, lora: ExpertLoRA, router, step: int) -> None:
                 torch.float32).cpu().contiguous()
     meta = {"step": str(int(step)), "rank": str(lora.rank),
             "alpha": str(lora.alpha)}
+    if shared_lora is not None:
+        meta["shared_rank"] = str(shared_lora.rank)
+        meta["shared_alpha"] = str(shared_lora.alpha)
     save_file(tensors, str(path), metadata=meta)
 
 
-def load_coadapt(path, lora: ExpertLoRA, router, layers,
-                 *, attach: bool = True) -> int:
-    """Load a :func:`save_coadapt` file into ``lora``/``router`` and attach.
+def load_coadapt(
+    path,
+    lora: ExpertLoRA,
+    router,
+    layers,
+    *,
+    attach: bool = True,
+    shared_lora: SharedExpertLoRA | None = None,
+) -> int:
+    """Load a :func:`save_coadapt` file into ``lora``/``router`` (and optional ``shared_lora``).
 
     Copies ``rel_mem_base`` into live ``rel_mem`` (matching ``load_observers``)
     so a freshly loaded router never routes on uninitialized session memory.
@@ -188,6 +277,13 @@ def load_coadapt(path, lora: ExpertLoRA, router, layers,
     lora.load_state_dict({k[len("lora."):]: v
                           for k, v in tensors.items()
                           if k.startswith("lora.")})
+    if shared_lora is not None:
+        shared_sd = {k[len("shared."):]: v
+                     for k, v in tensors.items()
+                     if k.startswith("shared.")}
+        if not shared_sd:
+            raise ValueError(f"{path} holds no shared.* tensors for SharedExpertLoRA")
+        shared_lora.load_state_dict(shared_sd)
     with torch.no_grad():
         for L, pack in enumerate(router.packs):
             for k in _pack_obs_keys(pack):
@@ -202,6 +298,8 @@ def load_coadapt(path, lora: ExpertLoRA, router, layers,
             pack.rel_mem.copy_(pack.rel_mem_base)
     if attach:
         lora.attach(layers)
+        if shared_lora is not None:
+            shared_lora.attach(layers)
     return int(meta.get("step", 0))
 
 
@@ -236,3 +334,59 @@ def chunked_ce(logits: torch.Tensor, labels: torch.Tensor,
         ce = F.cross_entropy(rows[lo:hi], flat_lab[lo:hi])
         loss = loss + ce * ((hi - lo) / n)
     return loss, n
+
+
+def chunked_ce_kl(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    teacher_idx: torch.Tensor,
+    teacher_val: torch.Tensor,
+    *,
+    kl_beta: float = 0.5,
+    kl_temp: float = 1.0,
+    chunks: int = 8,
+) -> tuple[torch.Tensor, float, float, int]:
+    """Chunked ``(1 - beta) * CE + beta * sparse_topK_KL(p_teacher || p_student)``.
+
+    Computes exact full-vocab ``log_softmax`` over row chunks (matching
+    :func:`chunked_ce`'s memory footprint) and evaluates the KL divergence on
+    the cached Top-``K`` teacher support ``teacher_idx [B, T-1, K]`` /
+    ``teacher_val [B, T-1, K]``. Zero extra peak VRAM over plain CE.
+    """
+    shift = logits[:, :-1, :]
+    lab = labels[:, 1:]
+    n = lab.numel()
+    if n == 0:
+        z = torch.zeros((), device=shift.device)
+        return z, 0.0, 0.0, 0
+    V = shift.shape[-1]
+    K = teacher_idx.shape[-1]
+    rows = shift.reshape(-1, V)
+    flat_lab = lab.reshape(-1)
+    flat_ti = teacher_idx.reshape(-1, K).to(device=shift.device, dtype=torch.long)
+    flat_tv = teacher_val.reshape(-1, K).to(device=shift.device, dtype=torch.float32)
+
+    total_loss = torch.zeros((), device=shift.device)
+    ce_acc = 0.0
+    kl_acc = 0.0
+    bounds = [(i * n) // chunks for i in range(chunks + 1)]
+    inv_t = 1.0 / float(kl_temp)
+    t2 = float(kl_temp) ** 2
+    for i in range(chunks):
+        lo, hi = bounds[i], bounds[i + 1]
+        if hi <= lo:
+            continue
+        w = (hi - lo) / n
+        r = rows[lo:hi].float()
+        ce = F.cross_entropy(r, flat_lab[lo:hi])
+        log_ps = F.log_softmax(r * inv_t, dim=-1)
+        s_topk_logp = log_ps.gather(-1, flat_ti[lo:hi])
+        tv_scaled = flat_tv[lo:hi] * inv_t
+        pt = F.softmax(tv_scaled, dim=-1)
+        log_pt = F.log_softmax(tv_scaled, dim=-1)
+        kl = (pt * (log_pt - s_topk_logp)).sum(dim=-1).mean() * t2
+        chunk_loss = (1.0 - kl_beta) * ce + kl_beta * kl
+        total_loss = total_loss + chunk_loss * w
+        ce_acc += float(ce.detach()) * w
+        kl_acc += float(kl.detach()) * w
+    return total_loss, ce_acc, kl_acc, n

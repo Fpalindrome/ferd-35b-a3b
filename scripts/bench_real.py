@@ -385,18 +385,32 @@ def main(argv: list[str] | None = None) -> int:
     lora_handles = None
     if args.coadapt:
         from safetensors import safe_open
-        from ferd_35b_a3b.lora import ExpertLoRA, load_coadapt
+        from ferd_35b_a3b.lora import ExpertLoRA, SharedExpertLoRA, load_coadapt
         with safe_open(args.coadapt, framework="pt") as f:
             meta = f.metadata() or {}
         lora = ExpertLoRA(cfg, rank=int(meta.get("rank", 4)),
                           alpha=float(meta.get("alpha", 8.0)))
+        shared_lora = None
+        if "shared_rank" in meta:
+            shared_lora = SharedExpertLoRA(
+                cfg,
+                rank=int(meta["shared_rank"]),
+                alpha=float(meta.get("shared_alpha", 8.0)),
+            )
         if torch.cuda.is_available():
             lora.to(dev)
+            if shared_lora is not None:
+                shared_lora.to(dev)
         layers = _decoder_layers(model)
-        step = load_coadapt(args.coadapt, lora, router, layers, attach=False)
+        step = load_coadapt(args.coadapt, lora, router, layers,
+                            attach=False, shared_lora=shared_lora)
         lora_handles = lora.attach(layers)
+        if shared_lora is not None:
+            lora_handles = lora_handles + shared_lora.attach(layers)
         print(f"ferd-bench-real: attached co-adapted checkpoint "
-              f"(step {step}) from {args.coadapt}", file=sys.stderr)
+              f"(step {step}, rank={lora.rank}"
+              + (f", shared_rank={shared_lora.rank}" if shared_lora else "")
+              + f") from {args.coadapt}", file=sys.stderr)
 
     if args.offset_bytes == 0 and "calib" in Path(args.corpus_file).name.lower():
         print("ferd-bench-real: WARNING scoring calibration corpus at "

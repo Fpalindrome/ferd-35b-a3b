@@ -46,8 +46,9 @@ import run_eval_arm as ev
 from bench_real import apply_tunings, load_tunings
 from calibrate import _decoder_layers, _load_model
 from ferd_35b_a3b.config import DEFAULT_MODEL_ID, FerdConfig
-from ferd_35b_a3b.lora import (ExpertLoRA, chunked_ce, cosine_scale,
-                               load_coadapt, save_coadapt)
+from ferd_35b_a3b.lora import (ExpertLoRA, SharedExpertLoRA, chunked_ce,
+                               chunked_ce_kl, cosine_scale, load_coadapt,
+                               save_coadapt)
 from ferd_35b_a3b.luhmann import LuhmannRouter
 from ferd_35b_a3b.ridge import load_observers
 
@@ -250,8 +251,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--grad-accum", type=int, default=8)
     p.add_argument("--lr-lora", type=float, default=1e-4)
     p.add_argument("--lr-obs", type=float, default=5e-6)
+    p.add_argument("--lr-delib", type=float, default=5e-5,
+                   help="learning rate for compact V5/V6 double-contingency "
+                        "deliberation heads (delib_W_*)")
     p.add_argument("--lora-rank", type=int, default=4)
     p.add_argument("--lora-alpha", type=float, default=8.0)
+    p.add_argument("--shared-lora-rank", type=int, default=0,
+                   help="optional rank for SharedExpertLoRA on mlp.shared_expert "
+                        "(0=off; 4 adds <5 MiB)")
+    p.add_argument("--shared-lora-alpha", type=float, default=8.0)
+    p.add_argument("--teacher-logits", default=None, metavar="PATH",
+                   help="optional offline Top-K stock teacher cache from "
+                        "cache_teacher_logits.py for CE + KL distillation")
+    p.add_argument("--kl-beta", type=float, default=0.5,
+                   help="weight on sparse Top-K KL loss when --teacher-logits is set")
+    p.add_argument("--kl-temp", type=float, default=1.0,
+                   help="softmax temperature for sparse Top-K KL distillation")
     p.add_argument("--save-every", type=int, default=50)
     p.add_argument("--save-prefix", default="results/coadapt")
     p.add_argument("--resume-coadapt", default=None, metavar="PATH",
@@ -333,11 +348,23 @@ def main(argv: list[str] | None = None) -> int:
         torch.cuda.set_per_process_memory_fraction(0.95)
 
     router = _make_router(cfg, args.observers, dev)
-    obs_trainable: list[torch.nn.Parameter] = [
-        p_ for p_ in router.parameters() if p_.requires_grad
-    ]
+    pole_trainable: list[torch.nn.Parameter] = []
+    delib_trainable: list[torch.nn.Parameter] = []
+    for pack in router.packs:
+        if pack.a_pos.requires_grad:
+            pole_trainable.append(pack.a_pos)
+        if pack.a_neg.requires_grad:
+            pole_trainable.append(pack.a_neg)
+        for sub_name in ("delib_W_st", "delib_W_id", "delib_W_q", "delib_W_k"):
+            sub = getattr(pack, sub_name, None)
+            if sub is not None and sub.weight.requires_grad:
+                delib_trainable.append(sub.weight)
     lora = ExpertLoRA(cfg, rank=args.lora_rank, alpha=args.lora_alpha)
     lora.to(dev)
+    shared_lora = (
+        SharedExpertLoRA(cfg, rank=args.shared_lora_rank, alpha=args.shared_lora_alpha).to(dev)
+        if args.shared_lora_rank > 0 else None
+    )
     step0 = args.step_offset
     if args.resume_coadapt:
         if not Path(args.resume_coadapt).exists():
@@ -345,26 +372,51 @@ def main(argv: list[str] | None = None) -> int:
                   f"{args.resume_coadapt}", file=sys.stderr)
             return 2
         resumed = load_coadapt(args.resume_coadapt, lora, router, layers,
-                               attach=False)
+                               attach=False, shared_lora=shared_lora)
         step0 = max(step0, resumed)
         print(f"ferd-coadapt: warm-started from {args.resume_coadapt} "
               f"(step {resumed})", flush=True)
     lora.attach(layers)
+    if shared_lora is not None:
+        shared_lora.attach(layers)
 
-    opt = torch.optim.AdamW([
-        {"params": list(lora.parameters()), "lr": args.lr_lora,
-         "name": "lora"},
-        {"params": obs_trainable, "lr": args.lr_obs, "name": "obs"},
-    ], foreach=False)  # foreach keeps 2x transient buffers; no headroom here
+    lora_params = list(lora.parameters()) + (
+        list(shared_lora.parameters()) if shared_lora is not None else []
+    )
+    param_groups = [
+        {"params": lora_params, "lr": args.lr_lora, "name": "lora"},
+        {"params": pole_trainable, "lr": args.lr_obs, "name": "obs"},
+    ]
+    if delib_trainable:
+        param_groups.append(
+            {"params": delib_trainable, "lr": args.lr_delib, "name": "delib"}
+        )
+    opt = torch.optim.AdamW(
+        param_groups,
+        foreach=False,  # foreach keeps 2x transient buffers; no headroom here
+    )
 
-    text = Path(args.corpus_file).read_text(encoding="utf-8")
-    raw = text.encode("utf-8")[args.offset_bytes:].decode("utf-8", "ignore")
-    ids = tokenizer(raw, add_special_tokens=False)["input_ids"]
-    sl = args.seq_len
-    chunks = [torch.tensor(ids[i:i + sl], dtype=torch.long)
-              for i in range(0, len(ids) - sl + 1, sl)]
+    teacher_cache = None
+    if args.teacher_logits:
+        if not Path(args.teacher_logits).exists():
+            print(f"ferd-coadapt: no teacher logits cache at "
+                  f"{args.teacher_logits}", file=sys.stderr)
+            return 2
+        from safetensors.torch import load_file
+        teacher_cache = load_file(args.teacher_logits)
+        ids_t = teacher_cache["input_ids"]
+        chunks = [ids_t[i].to(torch.long) for i in range(ids_t.shape[0])]
+        idx_order = list(range(len(chunks)))
+    else:
+        text = Path(args.corpus_file).read_text(encoding="utf-8")
+        raw = text.encode("utf-8")[args.offset_bytes:].decode("utf-8", "ignore")
+        ids = tokenizer(raw, add_special_tokens=False)["input_ids"]
+        sl = args.seq_len
+        chunks = [torch.tensor(ids[i:i + sl], dtype=torch.long)
+                  for i in range(0, len(ids) - sl + 1, sl)]
+        idx_order = list(range(len(chunks)))
     if not chunks:
-        print(f"ferd-coadapt: corpus yields no {sl}-token chunk",
+        print(f"ferd-coadapt: corpus yields no {args.seq_len}-token chunk",
               file=sys.stderr)
         return 2
 
@@ -374,19 +426,25 @@ def main(argv: list[str] | None = None) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     torch.manual_seed(args.seed)
-    stream = _chunk_cycle(chunks, args.seed)
+    idx_stream = _chunk_cycle(idx_order, args.seed)
     t0 = time.monotonic()
     _start_mem_thread()
     print(_mem_report(), flush=True)
     losses: list[float] = []
+    shared_n = sum(p_.numel() for p_ in shared_lora.parameters()) if shared_lora else 0
     print(f"ferd-coadapt: {sum(p_.numel() for p_ in lora.parameters())} lora "
-          f"params, {sum(p_.numel() for p_ in router.parameters())} obs "
-          f"params, {len(chunks)} corpus chunks, arm {args.arm}", flush=True)
+          f"+ {shared_n} shared_lora params, "
+          f"{sum(p_.numel() for p_ in router.parameters())} obs "
+          f"params, {len(chunks)} corpus chunks, arm {args.arm}"
+          + (f", kl_beta={args.kl_beta}" if teacher_cache is not None else ""),
+          flush=True)
     try:
         for step in range(1, args.steps + 1):
             opt.zero_grad(set_to_none=True)
             router.reset_session(reset_ema=True)
             micro = 0.0
+            micro_ce = 0.0
+            micro_kl = 0.0
             for m_ in range(args.grad_accum):
                 if m_ and torch.cuda.is_available():
                     # 768 MiB offload onloads interleave with the backward
@@ -395,22 +453,37 @@ def main(argv: list[str] | None = None) -> int:
                     # split. Reset cached segments between micros.
                     torch.cuda.empty_cache()
                 harness.begin_micro()
-                x = next(stream).unsqueeze(0).to(dev)
+                ci = next(idx_stream)
+                x = chunks[ci].unsqueeze(0).to(dev)
                 out = model(x)
-                loss, _ = chunked_ce(out.logits, x, chunks=8)
+                if teacher_cache is not None:
+                    ti = teacher_cache["topk_idx"][ci].unsqueeze(0)
+                    tv = teacher_cache["topk_val"][ci].unsqueeze(0)
+                    loss, ce_v, kl_v, _ = chunked_ce_kl(
+                        out.logits, x, ti, tv,
+                        kl_beta=args.kl_beta, kl_temp=args.kl_temp, chunks=8,
+                    )
+                    micro_ce += ce_v
+                    micro_kl += kl_v
+                else:
+                    loss, _ = chunked_ce(out.logits, x, chunks=8)
+                    micro_ce += float(loss.detach())
                 (loss / args.grad_accum).backward()
-                micro += float(loss)
+                micro += float(loss.detach())
             micro /= args.grad_accum
+            micro_ce /= args.grad_accum
+            micro_kl /= args.grad_accum
             losses.append(micro)
             scale = cosine_scale(step - 1, args.steps)
+            lr_map = {"lora": args.lr_lora, "obs": args.lr_obs, "delib": args.lr_delib}
             for g in opt.param_groups:
-                g["lr"] = {"lora": args.lr_lora,
-                           "obs": args.lr_obs}[g["name"]] * scale
+                g["lr"] = lr_map[g["name"]] * scale
             opt.step()
             peak = (torch.cuda.max_memory_allocated()
                     if torch.cuda.is_available() else 0)
             gstep = step0 + step
-            print(f"step {gstep}/{step0 + args.steps} loss {micro:.4f} "
+            kl_str = f" ce {micro_ce:.4f} kl {micro_kl:.4f}" if teacher_cache is not None else ""
+            print(f"step {gstep}/{step0 + args.steps} loss {micro:.4f}{kl_str} "
                   f"lr_lora {opt.param_groups[0]['lr']:.2e} "
                   f"peak_mib {peak >> 20}", flush=True)
             if step % args.save_every == 0:
@@ -419,7 +492,7 @@ def main(argv: list[str] | None = None) -> int:
                       f"stance_cos {m['stance_cos']:.4f} "
                       f"(over {m['stat_n']} layer-scores)", flush=True)
                 cp = f"{args.save_prefix}_step{gstep}.safetensors"
-                save_coadapt(cp, lora, router, gstep)
+                save_coadapt(cp, lora, router, gstep, shared_lora=shared_lora)
                 print(f"  saved {cp}", flush=True)
     except torch.OutOfMemoryError:
         # allocator's own view: segment pools and live blocks by size class

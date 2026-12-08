@@ -513,10 +513,16 @@ class LuhmannObserverPack(nn.Module):
                     halted = halted | (delta < self.cfg.eigen_halt_tol)
             sel_probs = p
             if self.cfg.eigen_weight_dispatch:
-                # Re-apply vote_temperature to eigen-consensus log-probs so
-                # entropy calibration stays decoupled from selection sharpness.
+                # Rescale eigen-consensus log-probs to match cand_scores'
+                # per-token std before applying vote_temperature: preserves
+                # live gradients into delib_W_* without over-flattening
+                # committee weights (which inflated h_mean 0.91 -> 0.97).
+                log_p = p.clamp_min(tiny).log()
+                lp_std = log_p.std(dim=-1, keepdim=True).clamp_min(1e-6)
+                s_std = scores.detach().std(dim=-1, keepdim=True).clamp_min(1e-6)
+                log_p_scaled = (log_p - log_p.mean(dim=-1, keepdim=True)) * (s_std / lp_std)
                 weight_probs = torch.softmax(
-                    p.clamp_min(tiny).log() * (sel_T / self.cfg.vote_temperature),
+                    log_p_scaled / self.cfg.vote_temperature,
                     dim=-1,
                 )
 
