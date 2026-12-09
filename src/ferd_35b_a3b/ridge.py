@@ -490,7 +490,12 @@ def calibrate(
         if val_overlaps:
             report["val_decision_overlap"] = sum(val_overlaps.values()) / len(val_overlaps)
 
-    report["tunings"] = _calibrate_tunings(router, pairs)
+    tuning_pairs = (
+        {L: (Xv, Yv, 1.0 - Yv) for L, (Xv, Yv) in val_slices.items()}
+        if val_slices else pairs
+    )
+    report["tunings"] = _calibrate_tunings(router, tuning_pairs)
+    report["tunings"]["calibrated_on_val"] = bool(val_slices)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     (out / "calibration_tunings.json").write_text(json.dumps(report["tunings"], indent=2))

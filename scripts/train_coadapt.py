@@ -48,7 +48,7 @@ from calibrate import _decoder_layers, _load_model
 from ferd_35b_a3b.config import DEFAULT_MODEL_ID, FerdConfig
 from ferd_35b_a3b.lora import (ExpertLoRA, SharedExpertLoRA, chunked_ce,
                                chunked_ce_kl, cosine_scale, load_coadapt,
-                               save_coadapt)
+                               pole_orthogonality_loss, save_coadapt)
 from ferd_35b_a3b.luhmann import LuhmannRouter
 from ferd_35b_a3b.ridge import load_observers
 
@@ -274,6 +274,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="weight on sparse Top-K KL loss when --teacher-logits is set")
     p.add_argument("--kl-temp", type=float, default=1.0,
                    help="softmax temperature for sparse Top-K KL distillation")
+    p.add_argument("--vote-temperature", type=float, default=None,
+                   help="override calibration_tunings vote_temperature "
+                        "(e.g. 2.0 for V5/V7 nonlinear_distinction so committee "
+                        "weights keep sharp h_mean ~ 0.93 instead of flat 0.996)")
+    p.add_argument("--blind-spot-halt-tol", type=float, default=0.0,
+                   help="optional Pillar 2b blind-spot early-halting tolerance "
+                        "during training (0.0=off; e.g. 0.90–0.94)")
+    p.add_argument("--min-active-experts", type=int, default=4,
+                   help="minimum active experts when --blind-spot-halt-tol > 0")
+    p.add_argument("--pole-ortho-beta", type=float, default=0.0,
+                   help="optional Luhmannian observer-pole orthogonality "
+                        "regularizer weight (0.0=off; e.g. 0.05 prevents "
+                        "rank-1 a_pos drift over 1,000+ steps)")
+    p.add_argument("--empty-cache-between-micros",
+                   action=argparse.BooleanOptionalAction, default=True,
+                   help="call torch.cuda.empty_cache() between grad-accum "
+                        "micros (needed under 24 GiB offload; pass "
+                        "--no-empty-cache-between-micros on 80 GiB cards)")
     p.add_argument("--save-every", type=int, default=50)
     p.add_argument("--save-prefix", default="results/coadapt")
     p.add_argument("--resume-coadapt", default=None, metavar="PATH",
@@ -329,6 +347,11 @@ def main(argv: list[str] | None = None) -> int:
     cfg = FerdConfig.from_pretrained(args.model)
     ev._apply_overrides(cfg, ev.ARMS[args.arm])
     apply_tunings(cfg, args.arm, tunings)
+    if args.vote_temperature is not None:
+        cfg.vote_temperature = float(args.vote_temperature)
+    if args.blind_spot_halt_tol > 0.0:
+        cfg.blind_spot_halt_tol = float(args.blind_spot_halt_tol)
+        cfg.min_active_experts = int(args.min_active_experts)
 
     tokenizer, model = _load_model(args)
     layers = _decoder_layers(model)
@@ -460,7 +483,7 @@ def main(argv: list[str] | None = None) -> int:
             micro_ce = 0.0
             micro_kl = 0.0
             for m_ in range(args.grad_accum):
-                if m_ and torch.cuda.is_available():
+                if m_ and args.empty_cache_between_micros and torch.cuda.is_available():
                     # 768 MiB offload onloads interleave with the backward
                     # working set and fragment the pool; step 2 of the smoke
                     # died on a contiguous request with 1.4 GiB free but
@@ -484,6 +507,9 @@ def main(argv: list[str] | None = None) -> int:
                     micro_ce += float(loss.detach())
                 (loss / args.grad_accum).backward()
                 micro += float(loss.detach())
+            if args.pole_ortho_beta > 0.0:
+                ortho = pole_orthogonality_loss(router)
+                (float(args.pole_ortho_beta) * ortho).backward()
             micro /= args.grad_accum
             micro_ce /= args.grad_accum
             micro_kl /= args.grad_accum
@@ -506,7 +532,15 @@ def main(argv: list[str] | None = None) -> int:
                       f"stance_cos {m['stance_cos']:.4f} "
                       f"(over {m['stat_n']} layer-scores)", flush=True)
                 cp = f"{args.save_prefix}_step{gstep}.safetensors"
-                save_coadapt(cp, lora, router, gstep, shared_lora=shared_lora)
+                extra_meta = {
+                    "vote_temperature": f"{cfg.vote_temperature:.6f}",
+                    "blind_spot_halt_tol": f"{cfg.blind_spot_halt_tol:.6f}",
+                    "min_active_experts": str(int(cfg.min_active_experts)),
+                }
+                save_coadapt(
+                    cp, lora, router, gstep,
+                    shared_lora=shared_lora, extra_meta=extra_meta,
+                )
                 print(f"  saved {cp}", flush=True)
     except torch.OutOfMemoryError:
         # allocator's own view: segment pools and live blocks by size class

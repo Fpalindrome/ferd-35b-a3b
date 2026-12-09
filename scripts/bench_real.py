@@ -388,6 +388,12 @@ def main(argv: list[str] | None = None) -> int:
         from ferd_35b_a3b.lora import ExpertLoRA, SharedExpertLoRA, load_coadapt
         with safe_open(args.coadapt, framework="pt") as f:
             meta = f.metadata() or {}
+        if "vote_temperature" in meta:
+            cfg.vote_temperature = float(meta["vote_temperature"])
+        if "blind_spot_halt_tol" in meta:
+            cfg.blind_spot_halt_tol = float(meta["blind_spot_halt_tol"])
+        if "min_active_experts" in meta:
+            cfg.min_active_experts = int(meta["min_active_experts"])
         lora = ExpertLoRA(cfg, rank=int(meta.get("rank", 4)),
                           alpha=float(meta.get("alpha", 8.0)))
         shared_lora = None

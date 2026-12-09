@@ -232,6 +232,7 @@ def save_coadapt(
     step: int,
     *,
     shared_lora: SharedExpertLoRA | None = None,
+    extra_meta: dict[str, str] | None = None,
 ) -> None:
     """Write LoRA (+ optional SharedExpertLoRA) + observer tensors to one safetensors file."""
     tensors: dict[str, torch.Tensor] = {}
@@ -252,6 +253,9 @@ def save_coadapt(
     if shared_lora is not None:
         meta["shared_rank"] = str(shared_lora.rank)
         meta["shared_alpha"] = str(shared_lora.alpha)
+    if extra_meta:
+        for mk, mv in extra_meta.items():
+            meta[str(mk)] = str(mv)
     save_file(tensors, str(path), metadata=meta)
 
 
@@ -390,3 +394,27 @@ def chunked_ce_kl(
         ce_acc += float(ce.detach()) * w
         kl_acc += float(kl.detach()) * w
     return total_loss, ce_acc, kl_acc, n
+
+
+def pole_orthogonality_loss(router) -> torch.Tensor:
+    """Mean squared off-diagonal cosine of ``a_pos`` poles across all layers.
+
+    Pure Luhmannian observer non-redundancy regularizer (zero router-balancing
+    loss): prevents rank-1 collapse of the marked poles ``a_pos`` under long
+    KL-distillation runs so ``stance_cos`` stays strictly below the 0.30 gate.
+    """
+    terms: list[torch.Tensor] = []
+    for pack in router.packs:
+        if not pack.a_pos.requires_grad:
+            continue
+        u = F.normalize(pack.a_pos.float(), dim=-1)
+        g = u @ u.T
+        n = g.shape[0]
+        if n <= 1:
+            continue
+        off_sq = (g.pow(2).sum() - g.diagonal().pow(2).sum()) / (n * (n - 1))
+        terms.append(off_sq)
+    if not terms:
+        dev = next(router.parameters()).device
+        return torch.zeros((), device=dev)
+    return torch.stack(terms).mean()

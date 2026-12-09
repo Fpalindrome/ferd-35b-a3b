@@ -178,7 +178,10 @@ with under-trained `delib_W_*` (`lr_obs = 5e-6`) over-flattens weights
 > **V6 Zero-Training Diagnostics (`wikitext2_test`, `stock = 7.237`):**
 > `luhmann_v5_autopoietic` beats `first_order` (`-1.21` PPL) and `blindspot` (`-0.51` PPL) monotonically on both held-out corpora, and std-rescaled `eigen_weight_dispatch` eliminated V5's `+3.0` PPL penalty (`21.476` vs. `21.464` off). However, `calibration_tunings.json`'s `vote_temperature = 6.94` (fit for V4 linear clarity) is ~3.5× too hot for V5's Z-scored `nonlinear_distinction` (`h_mean = 0.996`): lowering `vote_temperature` to `2.0` drops PPL `21.476 → 19.145` (`h_mean = 0.932`) for free, and blind-spot early halting (`tol = 0.94`, `4.00` active experts = **50% less MoE compute**) drops PPL further to **`18.179`** (`43.5 tok/s`) while eliminating repetition loops in side-by-side generation.
 
-200 CPU tests pass (`make test`), no network, no CUDA.
+206 CPU tests pass (`make test`), no network, no CUDA.
+
+### Colab A100 / H100 (80 GB) V7 Scale-Up
+Open [notebooks/colab_v7_train.ipynb](notebooks/colab_v7_train.ipynb) (or run `python scripts/run_v7_colab.py --steps 1000 --work-dir /content/drive/MyDrive/ferd_v7`) to build a leakage-free **50% Chat + 30% Prose + 20% Code** corpus (`scripts/build_v7_corpus.py`), calibrate held-out tunings, and train `rank=16` `ExpertLoRA` + `rank=8` `SharedExpertLoRA` at sharp `--vote-temperature 2.0` + `--pole-ortho-beta 0.05` with zero PCIe offloading (~2–3 h for 1,000 steps / 4.1M tokens).
 
 ## Run it yourself
 
@@ -187,7 +190,7 @@ Prerequisites: one RTX 3090 (24 GB), 64 GB DDR5, Windows or Linux, Python
 
 ```
 make install   # pip install -e ".[hf]"
-make test      # 195 CPU tests, no GPU, no network
+make test      # 206 CPU tests, no GPU, no network
 make smoke     # chat dry-run, no weights needed
 ```
 
