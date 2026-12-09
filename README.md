@@ -157,7 +157,28 @@ with under-trained `delib_W_*` (`lr_obs = 5e-6`) over-flattens weights
 
 <!-- V5_FINAL_LADDER_END -->
 
-195 CPU tests pass (`make test`), no network, no CUDA.
+<!-- V6_FINAL_LADDER_START -->
+### V6 Autopoietic Co-Adaptation Final Ladder (150 steps, Top-32 KL + rank-8 + SharedExpertLoRA + `lr_delib=5e-5`)
+
+| Corpus | Arm | Checkpoint | PPL | Stock PPL | Ratio | `h_mean` | `stance_cos` | `peak_mib` | `tok/s` |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `holdout_frankenstein` | `stock_top8` | `base` | **1.478** | 1.478 | 1.00× | 0.9591 | 0.0792 | 17486 | 39.15 |
+| `holdout_frankenstein` | `luhmann_v5_first_order` | `step150` | **14.180** | 1.478 | 9.59× | 0.9959 | 0.4314 | 19255 | 19.07 |
+| `holdout_frankenstein` | `luhmann_v5_blindspot` | `step150` | **13.485** | 1.478 | 9.12× | 0.9957 | 0.3874 | 19255 | 18.98 |
+| `holdout_frankenstein` | `luhmann_v5_autopoietic` | `step100` | **14.739** | 1.478 | 9.97× | 0.9958 | 0.3205 | 19257 | 18.86 |
+| `holdout_frankenstein` | `luhmann_v5_autopoietic` | `step150` | **12.724** | 1.478 | 8.61× | 0.9957 | 0.3316 | 19257 | 18.81 |
+| `wikitext2_test` | `stock_top8` | `base` | **7.237** | 7.237 | 1.00× | 0.9589 | 0.0972 | 17486 | 41.85 |
+| `wikitext2_test` | `luhmann_v5_first_order` | `step150` | **22.688** | 7.237 | 3.13× | 0.9965 | 0.4353 | 19255 | 19.96 |
+| `wikitext2_test` | `luhmann_v5_blindspot` | `step150` | **21.989** | 7.237 | 3.04× | 0.9964 | 0.3960 | 19255 | 19.01 |
+| `wikitext2_test` | `luhmann_v5_autopoietic` | `step100` | **24.144** | 7.237 | 3.34× | 0.9962 | 0.3309 | 19257 | 17.84 |
+| `wikitext2_test` | `luhmann_v5_autopoietic` | `step150` | **21.476** | 7.237 | 2.97× | 0.9964 | 0.3470 | 19257 | 18.12 |
+
+<!-- V6_FINAL_LADDER_END -->
+
+> **V6 Zero-Training Diagnostics (`wikitext2_test`, `stock = 7.237`):**
+> `luhmann_v5_autopoietic` beats `first_order` (`-1.21` PPL) and `blindspot` (`-0.51` PPL) monotonically on both held-out corpora, and std-rescaled `eigen_weight_dispatch` eliminated V5's `+3.0` PPL penalty (`21.476` vs. `21.464` off). However, `calibration_tunings.json`'s `vote_temperature = 6.94` (fit for V4 linear clarity) is ~3.5× too hot for V5's Z-scored `nonlinear_distinction` (`h_mean = 0.996`): lowering `vote_temperature` to `2.0` drops PPL `21.476 → 19.145` (`h_mean = 0.932`) for free, and blind-spot early halting (`tol = 0.94`, `4.00` active experts = **50% less MoE compute**) drops PPL further to **`18.179`** (`43.5 tok/s`) while eliminating repetition loops in side-by-side generation.
+
+200 CPU tests pass (`make test`), no network, no CUDA.
 
 ## Run it yourself
 
