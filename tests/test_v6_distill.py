@@ -166,10 +166,13 @@ def test_train_coadapt_v6_cli_flags():
         "--lora-rank", "8", "--lora-alpha", "16.0",
         "--shared-lora-rank", "4", "--shared-lora-alpha", "8.0",
         "--lr-delib", "5e-5",
+        "--micro-batch-size", "4", "--grad-accum", "2",
+        "--optim", "adamw8bit",
         "--teacher-logits", "data/v6_teacher_top32.safetensors",
         "--kl-beta", "0.5",
     ])
     assert a.lora_rank == 8 and a.lora_alpha == 16.0
     assert a.shared_lora_rank == 4 and a.lr_delib == 5e-5
+    assert a.micro_batch_size == 4 and a.grad_accum == 2 and a.optim == "adamw8bit"
     assert a.teacher_logits == "data/v6_teacher_top32.safetensors"
     assert a.kl_beta == 0.5

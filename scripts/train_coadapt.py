@@ -248,7 +248,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--smoke", action="store_true",
                    help="3 steps + one checkpoint: WDDM memory smoke test")
     p.add_argument("--seq-len", type=int, default=512)
+    p.add_argument("--micro-batch-size", type=int, default=1,
+                   help="chunks packed per forward/backward micro-batch "
+                        "(e.g. 4 with --grad-accum 2 keeps 4096 tok/step "
+                        "while cutting PCIe offload transfers 4x)")
     p.add_argument("--grad-accum", type=int, default=8)
+    p.add_argument("--optim", choices=("adamw", "adamw8bit"), default="adamw",
+                   help="optimizer backend; adamw8bit (bitsandbytes) saves "
+                        "~2.6 GiB on rank-8 LoRA states")
     p.add_argument("--lr-lora", type=float, default=1e-4)
     p.add_argument("--lr-obs", type=float, default=5e-6)
     p.add_argument("--lr-delib", type=float, default=5e-5,
@@ -391,10 +398,14 @@ def main(argv: list[str] | None = None) -> int:
         param_groups.append(
             {"params": delib_trainable, "lr": args.lr_delib, "name": "delib"}
         )
-    opt = torch.optim.AdamW(
-        param_groups,
-        foreach=False,  # foreach keeps 2x transient buffers; no headroom here
-    )
+    if args.optim == "adamw8bit":
+        import bitsandbytes as bnb
+        opt = bnb.optim.AdamW8bit(param_groups)
+    else:
+        opt = torch.optim.AdamW(
+            param_groups,
+            foreach=False,  # foreach keeps 2x transient buffers; no headroom here
+        )
 
     teacher_cache = None
     if args.teacher_logits:
@@ -432,10 +443,13 @@ def main(argv: list[str] | None = None) -> int:
     print(_mem_report(), flush=True)
     losses: list[float] = []
     shared_n = sum(p_.numel() for p_ in shared_lora.parameters()) if shared_lora else 0
+    mb = max(1, int(args.micro_batch_size))
+    ce_chunks = 8 * mb
     print(f"ferd-coadapt: {sum(p_.numel() for p_ in lora.parameters())} lora "
           f"+ {shared_n} shared_lora params, "
           f"{sum(p_.numel() for p_ in router.parameters())} obs "
-          f"params, {len(chunks)} corpus chunks, arm {args.arm}"
+          f"params, {len(chunks)} corpus chunks, arm {args.arm}, "
+          f"mb={mb}xga={args.grad_accum}, optim={args.optim}"
           + (f", kl_beta={args.kl_beta}" if teacher_cache is not None else ""),
           flush=True)
     try:
@@ -453,20 +467,20 @@ def main(argv: list[str] | None = None) -> int:
                     # split. Reset cached segments between micros.
                     torch.cuda.empty_cache()
                 harness.begin_micro()
-                ci = next(idx_stream)
-                x = chunks[ci].unsqueeze(0).to(dev)
+                batch_ids = [next(idx_stream) for _ in range(mb)]
+                x = torch.stack([chunks[ci] for ci in batch_ids], dim=0).to(dev)
                 out = model(x)
                 if teacher_cache is not None:
-                    ti = teacher_cache["topk_idx"][ci].unsqueeze(0)
-                    tv = teacher_cache["topk_val"][ci].unsqueeze(0)
+                    ti = torch.stack([teacher_cache["topk_idx"][ci] for ci in batch_ids], dim=0)
+                    tv = torch.stack([teacher_cache["topk_val"][ci] for ci in batch_ids], dim=0)
                     loss, ce_v, kl_v, _ = chunked_ce_kl(
                         out.logits, x, ti, tv,
-                        kl_beta=args.kl_beta, kl_temp=args.kl_temp, chunks=8,
+                        kl_beta=args.kl_beta, kl_temp=args.kl_temp, chunks=ce_chunks,
                     )
                     micro_ce += ce_v
                     micro_kl += kl_v
                 else:
-                    loss, _ = chunked_ce(out.logits, x, chunks=8)
+                    loss, _ = chunked_ce(out.logits, x, chunks=ce_chunks)
                     micro_ce += float(loss.detach())
                 (loss / args.grad_accum).backward()
                 micro += float(loss.detach())
@@ -518,7 +532,7 @@ def main(argv: list[str] | None = None) -> int:
         "lora_params": sum(p_.numel() for p_ in lora.parameters()),
         "obs_params": sum(p_.numel() for p_ in router.parameters()),
         "peak_mib": peak_mib, "wall_seconds": wall,
-        "tok_s": args.steps * args.grad_accum * args.seq_len / max(wall, 1e-9),
+        "tok_s": args.steps * args.grad_accum * mb * args.seq_len / max(wall, 1e-9),
     }, indent=2))
     return 0
 
