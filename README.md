@@ -175,6 +175,27 @@ with under-trained `delib_W_*` (`lr_obs = 5e-6`) over-flattens weights
 
 <!-- V6_FINAL_LADDER_END -->
 
+<!-- V7_FINAL_LADDER_START -->
+### V7 Autopoietic Co-Adaptation Final Ladder (150 steps, Chat+Prose+Code Top-32 KL + `vote_T=2.5` + `pole_ortho=0.05` + rank-8 + SharedExpertLoRA)
+
+| Corpus | Arm | Checkpoint | PPL | Stock PPL | Ratio | `h_mean` | `stance_cos` | `peak_mib` | `tok/s` |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `holdout_frankenstein` | `stock_top8` | `base` | **1.478** | 1.478 | 1.00× | 0.9591 | 0.0792 | 17486 | 37.00 |
+| `holdout_frankenstein` | `luhmann_v5_first_order` | `step150` | **10.377** | 1.478 | 7.02× | 0.9567 | 0.3364 | 19255 | 18.00 |
+| `holdout_frankenstein` | `luhmann_v5_blindspot` | `step150` | **10.064** | 1.478 | 6.81× | 0.9556 | 0.3086 | 19255 | 17.55 |
+| `holdout_frankenstein` | `luhmann_v5_autopoietic` | `step100` | **10.855** | 1.478 | 7.34× | 0.9549 | 0.2667 | 19257 | 17.36 |
+| `holdout_frankenstein` | `luhmann_v5_autopoietic` | `step150` | **9.651** | 1.478 | 6.53× | 0.9556 | 0.2712 | 19257 | 17.32 |
+| `wikitext2_test` | `stock_top8` | `base` | **7.237** | 7.237 | 1.00× | 0.9589 | 0.0972 | 17486 | 39.91 |
+| `wikitext2_test` | `luhmann_v5_first_order` | `step150` | **19.958** | 7.237 | 2.76× | 0.9595 | 0.3345 | 19255 | 18.89 |
+| `wikitext2_test` | `luhmann_v5_blindspot` | `step150` | **19.853** | 7.237 | 2.74× | 0.9588 | 0.3079 | 19255 | 18.13 |
+| `wikitext2_test` | `luhmann_v5_autopoietic` | `step100` | **21.579** | 7.237 | 2.98× | 0.9583 | 0.2742 | 19257 | 18.06 |
+| `wikitext2_test` | `luhmann_v5_autopoietic` | `step150` | **19.702** | 7.237 | 2.72× | 0.9591 | 0.2748 | 19257 | 18.04 |
+
+<!-- V7_FINAL_LADDER_END -->
+
+> **V7 Zero-Training Diagnostics & Side-by-Side Chat (`wikitext2_test`, `stock = 7.237`):**
+> `luhmann_v5_autopoietic` passes **every strict routing & VRAM gate** on both held-out corpora (`h_mean = 0.9591` matching stock `0.9589`, `stance_cos = 0.271–0.275 <= 0.30`, `peak_mib = 18.1 GiB` train / `19.3 GiB` eval) and beats `first_order` and `blindspot` monotonically. Adding zero-training blind-spot early halting (`tol = 0.90`, **`4.16` active experts = 48% less MoE compute**) drops WikiText-2 PPL further to **`17.258`** (`42.4 tok/s`, `stance_cos = 0.2554`), and 6-prompt side-by-side chat generation shows **zero repetition loops** with exact JSON extraction, `ZeroDivisionError` diagnosis/fix, `O(n log n)` `merge_intervals` setup, and exact bat-and-ball algebra (`(x + 1.00) + x = 1.10`).
+
 > **V6 Zero-Training Diagnostics (`wikitext2_test`, `stock = 7.237`):**
 > `luhmann_v5_autopoietic` beats `first_order` (`-1.21` PPL) and `blindspot` (`-0.51` PPL) monotonically on both held-out corpora, and std-rescaled `eigen_weight_dispatch` eliminated V5's `+3.0` PPL penalty (`21.476` vs. `21.464` off). However, `calibration_tunings.json`'s `vote_temperature = 6.94` (fit for V4 linear clarity) is ~3.5× too hot for V5's Z-scored `nonlinear_distinction` (`h_mean = 0.996`): lowering `vote_temperature` to `2.0` drops PPL `21.476 → 19.145` (`h_mean = 0.932`) for free, and blind-spot early halting (`tol = 0.94`, `4.00` active experts = **50% less MoE compute**) drops PPL further to **`18.179`** (`43.5 tok/s`) while eliminating repetition loops in side-by-side generation.
 

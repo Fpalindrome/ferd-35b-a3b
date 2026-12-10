@@ -145,8 +145,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--steps", type=int, default=1000,
                    help="total co-adaptation steps (1000 steps @ 4096 tok/step = 4.1M tokens)")
     p.add_argument("--save-every", type=int, default=100)
-    p.add_argument("--vote-temperature", type=float, default=2.0,
-                   help="committee weight temperature (2.0 keeps sharp h_mean ~ 0.93)")
+    p.add_argument("--vote-temperature", type=float, default=2.5,
+                   help="committee weight temperature (2.5 locks h_mean ~ 0.959 matching stock)")
     p.add_argument("--pole-ortho-beta", type=float, default=0.05,
                    help="observer pole orthogonality guard weight")
     p.add_argument("--kl-beta", type=float, default=0.5)
